@@ -3489,16 +3489,34 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
    }
    case nir_op_udot_4x8_uadd_sat:
    case nir_op_udot_4x8_uadd: {
-      assert(b->shader->arch >= 9);
-      bi_idpadd_v4u8_to(b, dst, s0, s1, s2,
-                        instr->op == nir_op_udot_4x8_uadd_sat);
+      if (b->shader->arch >= 9) {
+         bi_idpadd_v4u8_to(b, dst, s0, s1, s2,
+                           instr->op == nir_op_udot_4x8_uadd_sat);
+      } else {
+         /* Bifrost v7: IDP.v4i8 (FMA unit) has no accumulator and no
+          * saturation (has_udot_4x8_sat is false there, so NIR lowers the
+          * _sat form); its per-source sign bit lives in the abs modifier,
+          * clear = zero-extend.
+          */
+         assert(b->shader->arch == 7 && instr->op == nir_op_udot_4x8_uadd);
+         bi_index t = bi_temp(b->shader);
+         bi_idp_v4i8_to(b, t, s0, s1);
+         bi_iadd_u32_to(b, dst, t, s2, false);
+      }
       break;
    }
    case nir_op_sdot_4x8_iadd_sat:
    case nir_op_sdot_4x8_iadd: {
-      assert(b->shader->arch >= 9);
-      bi_idpadd_v4s8_to(b, dst, s0, s1, s2,
-                        instr->op == nir_op_sdot_4x8_iadd_sat);
+      if (b->shader->arch >= 9) {
+         bi_idpadd_v4s8_to(b, dst, s0, s1, s2,
+                           instr->op == nir_op_sdot_4x8_iadd_sat);
+      } else {
+         /* Bifrost v7: as above, abs set on both sources = sign-extend. */
+         assert(b->shader->arch == 7 && instr->op == nir_op_sdot_4x8_iadd);
+         bi_index t = bi_temp(b->shader);
+         bi_idp_v4i8_to(b, t, bi_abs(s0), bi_abs(s1));
+         bi_iadd_s32_to(b, dst, t, s2, false);
+      }
       break;
    }
 

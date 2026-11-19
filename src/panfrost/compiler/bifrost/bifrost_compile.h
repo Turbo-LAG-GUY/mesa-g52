@@ -145,9 +145,9 @@ bool valhall_can_merge_workgroups(nir_shader *nir);
                                  BITFIELD_BIT(MESA_SHADER_FRAGMENT),           \
       .lower_hadd = arch >= 11,                                                \
       .discard_is_demote = true,                                               \
-      .has_udot_4x8 = arch >= 9,                                               \
+      .has_udot_4x8 = arch >= 7,                                               \
       .has_udot_4x8_sat = arch >= 9,                                           \
-      .has_sdot_4x8 = arch >= 9,                                               \
+      .has_sdot_4x8 = arch >= 7,                                               \
       .has_sdot_4x8_sat = arch >= 9,                                           \
                                                                                \
       .divergence_analysis_options = merge_workgroups ?                        \
@@ -157,6 +157,7 @@ bool valhall_can_merge_workgroups(nir_shader *nir);
    };
 
 DEFINE_OPTIONS(bifrost_nir_options_v6, 6, false);
+DEFINE_OPTIONS(bifrost_nir_options_v7, 7, false);
 DEFINE_OPTIONS(bifrost_nir_options_v9, 9, false);
 DEFINE_OPTIONS(bifrost_nir_options_v9_merge_wg, 9, true);
 DEFINE_OPTIONS(bifrost_nir_options_v11, 11, false);

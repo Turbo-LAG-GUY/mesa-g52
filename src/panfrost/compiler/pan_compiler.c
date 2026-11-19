@@ -42,9 +42,11 @@ pan_get_nir_shader_compiler_options(unsigned arch, bool merge_wg)
       assert(!merge_wg);
       return &midgard_nir_options;
    case 6:
-   case 7:
       assert(!merge_wg);
       return &bifrost_nir_options_v6;
+   case 7:
+      assert(!merge_wg);
+      return &bifrost_nir_options_v7;
    case 9:
    case 10:
       return merge_wg ? &bifrost_nir_options_v9_merge_wg :
