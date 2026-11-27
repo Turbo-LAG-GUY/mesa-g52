@@ -17,7 +17,7 @@ struct bifrost_precompiled_kernel_sysvals {
    struct {
       unsigned x, y, z;
    } num_workgroups;
-   uint64_t printf_buffer_address;
+   uint64_t printf_buffer_address __attribute__((aligned(8)));
 } __attribute__((aligned(8)));
 
 #define BIFROST_PRECOMPILED_KERNEL_SYSVALS_SIZE                                \
