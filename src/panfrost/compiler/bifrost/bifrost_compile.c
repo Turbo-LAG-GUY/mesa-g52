@@ -2690,6 +2690,10 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
          I = bi_f32_to_f16_to(b, dst, s0);
       }
 
+      /* Bifrost uses the conversion's FTZ flag to flush FP16 results. */
+      if (b->shader->arch < 9 && b->shader->ftz_fp16)
+         I->ftz = true;
+
       /* Override rounding if explicitly requested. Otherwise, the
        * default rounding mode is selected by the builder. Depending
        * on the float controls required by the shader, the default
@@ -2980,9 +2984,15 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
                  s1, BI_CMPF_GT);
       break;
 
-   case nir_op_f2f32:
-      bi_f16_to_f32_to(b, dst, s0);
+   case nir_op_f2f32: {
+      bi_instr *f32 = bi_f16_to_f32_to(b, dst, s0);
+
+      /* Bifrost uses the conversion's FTZ flag to flush FP16 inputs. */
+      if (b->shader->arch < 9 && b->shader->ftz_fp16)
+         f32->ftz = true;
+
       break;
+   }
 
    case nir_op_fquantize2f16: {
       bi_instr *f16 =
@@ -4229,6 +4239,7 @@ bi_compile_variant_nir(nir_shader *nir,
    unsigned execution_mode = nir->info.float_controls_execution_mode;
    ctx->rtz_fp16 = nir_is_rounding_mode_rtz(execution_mode, 16);
    ctx->rtz_fp32 = nir_is_rounding_mode_rtz(execution_mode, 32);
+   ctx->ftz_fp16 = nir_is_denorm_flush_to_zero(execution_mode, 16);
    ctx->ftz_fp32 = nir_is_denorm_flush_to_zero(execution_mode, 32);
 
    if (idvs == BI_IDVS_POSITION || idvs == BI_IDVS_VARYING) {
