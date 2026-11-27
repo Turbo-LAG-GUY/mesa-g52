@@ -433,7 +433,7 @@ struct pan_shader_info {
    struct pan_stats stats, stats_idvs_varying;
 
    /* Bit mask of preloaded registers */
-   uint64_t preload;
+   uint64_t preload __attribute__((aligned(8)));
 
    union {
       struct {
@@ -497,7 +497,7 @@ struct pan_shader_info {
          /* If IDVS is in use, bit mask of preloaded registers
           * used by the varying shader
           */
-         uint64_t secondary_preload;
+         uint64_t secondary_preload __attribute__((aligned(8)));
       } vs;
 
       struct {
@@ -527,7 +527,7 @@ struct pan_shader_info {
    bool contains_barrier;
    bool separable;
    bool writes_global;
-   uint64_t outputs_written;
+   uint64_t outputs_written __attribute__((aligned(8)));
 
    /* Floating point controls that the driver should try to honour */
    bool ftz_fp16, ftz_fp32;
@@ -541,7 +541,7 @@ struct pan_shader_info {
    unsigned attributes_read_count;
    unsigned attribute_count;
    unsigned attributes_read;
-   uint64_t images_used;
+   uint64_t images_used __attribute__((aligned(8)));
 
    struct {
       /* Bitfield of noperspective varyings, starting at VARYING_SLOT_VAR0 */
