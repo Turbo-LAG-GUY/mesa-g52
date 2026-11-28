@@ -1288,12 +1288,14 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
          return result;
    }
 
-   /* This allocates and initializes the image table, which we need before we
-    * can copy descriptors.
+   /* Attribute tables are allocated for each draw.  If the VS uses the image
+    * table, copy its descriptor entries again on every draw, even when only
+    * draw state such as push constants has changed.
     */
    panvk_draw_prepare_attributes(cmdbuf, draw);
 
-   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS)) {
+   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS) ||
+       vs_desc_info->others.count[PANVK_BIFROST_DESC_TABLE_IMG]) {
       result = panvk_draw_prepare_vs_copy_desc_job(cmdbuf, draw);
       if (result != VK_SUCCESS)
          return result;
