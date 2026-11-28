@@ -1119,9 +1119,11 @@ panvk_draw_prepare_vs_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
    unsigned num_vbs = util_last_bit(vi->bindings_valid);
    struct pan_ptr ptr;
 
+   /* The copy shader adds this to an attribute-buffer index, not a byte
+    * offset. Each vertex buffer occupies two attribute-buffer slots. */
    VkResult result = panvk_per_arch(meta_get_copy_desc_job)(
       cmdbuf, vs_desc_info, &cmdbuf->state.gfx.desc_state, vs_desc_state,
-      num_vbs * pan_size(ATTRIBUTE_BUFFER) * 2, &ptr);
+      num_vbs * 2, &ptr);
    if (result != VK_SUCCESS)
       return result;
 
