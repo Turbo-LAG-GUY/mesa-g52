@@ -866,6 +866,19 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, const struct lower_desc_ctx *ctx)
          UNREACHABLE("Unsupported texture query op");
       }
 
+#if PAN_ARCH == 7
+      if (dim != GLSL_SAMPLER_DIM_BUF) {
+         /* Real texture views have a surface table. The constant-zero null
+          * texture has none, and its encoded 1x1 dimensions are private.
+          */
+         nir_def *surfaces = load_resource_deref_desc(
+            b, deref, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16, 2, 32, ctx);
+         nir_def *present = nir_ine_imm(b, nir_ior(b, nir_channel(b, surfaces, 0),
+                                                    nir_channel(b, surfaces, 1)), 0);
+         res = nir_bcsel(b, present, res,
+                         nir_imm_zero(b, res->num_components, res->bit_size));
+      }
+#endif
       nir_def_replace(&tex->def, res);
       return true;
    }

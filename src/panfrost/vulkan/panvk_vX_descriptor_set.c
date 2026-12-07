@@ -22,6 +22,7 @@
 #include "util/bitset.h"
 
 #include "genxml/gen_macros.h"
+#include "pan_format.h"
 
 #include "panvk_buffer.h"
 #include "panvk_buffer_view.h"
@@ -140,9 +141,27 @@ write_image_view_desc(struct panvk_descriptor_set *set,
 
    if (pImageInfo->imageView == VK_NULL_HANDLE) {
       for (uint8_t plane = 0; plane < binding_layout->textures_per_desc;
-           plane++)
+           plane++) {
+#if PAN_ARCH == 7
+         if (type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+            /* Bifrost faults when sampling an all-zero texture descriptor.
+             * A constant texture has no surface table and fetches no memory.
+             * See panfrost_emit_null_texture() in the Gallium driver.
+             */
+            struct mali_texture_packed tex;
+            pan_pack(&tex, TEXTURE, cfg) {
+               cfg.dimension = MALI_TEXTURE_DIMENSION_2D;
+               cfg.width = cfg.height = cfg.depth = cfg.array_size = 1;
+               cfg.format = MALI_PACK_FMT(CONSTANT, 0000, L);
+               cfg.texel_ordering = MALI_TEXTURE_LAYOUT_LINEAR;
+            }
+            write_desc(set, binding, elem, &tex, get_tex_subdesc_info(type, plane));
+            continue;
+         }
+#endif
          write_nulldesc(set, binding, elem,
                         get_tex_subdesc_info(binding_layout->type, plane));
+      }
       return;
    }
 
