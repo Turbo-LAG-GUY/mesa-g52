@@ -58,6 +58,7 @@ struct lower_desc_ctx {
    struct hash_table_u64 *ht;
    bool add_bounds_checks;
    bool null_descriptor_support;
+   bool robust_texel_buffers;
    nir_address_format ubo_addr_format;
    nir_address_format ssbo_addr_format;
 };
@@ -571,6 +572,48 @@ load_resource_deref_desc(nir_builder *b, nir_deref_instr *deref,
 #endif
 }
 
+#if PAN_ARCH == 7
+/* Each texel descriptor carries its exact range in elements and the
+ * missing-alpha replacement. Both fields are zero for a null descriptor.
+ */
+static nir_def *
+load_texel_limits(nir_builder *b, nir_deref_instr *deref,
+                  const struct lower_desc_ctx *ctx)
+{
+   return load_resource_deref_desc(b, deref, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                                   24, 2, 32, ctx);
+}
+
+static nir_def *
+texel_oob_value(nir_builder *b, nir_def *def, nir_alu_type type, nir_def *limits)
+{
+   nir_def *val = nir_imm_zero(b, def->num_components, def->bit_size);
+   if (def->num_components == 4) {
+      nir_def *alpha = nir_channel(b, limits, 1);
+      alpha = nir_alu_type_get_base_type(type) == nir_type_float
+                 ? nir_u2fN(b, alpha, def->bit_size)
+                 : nir_u2uN(b, alpha, def->bit_size);
+      val = nir_vector_insert_imm(b, val, alpha, 3);
+   }
+   return val;
+}
+
+/* The instruction has already had its descriptor dereference lowered. */
+static void
+predicate_access(nir_builder *b, nir_instr *instr, nir_def *valid, nir_def *fallback)
+{
+   b->cursor = nir_before_instr(instr);
+   nir_push_if(b, valid);
+   nir_instr *copy = nir_instr_clone(b->shader, instr);
+   nir_builder_instr_insert(b, copy);
+   nir_pop_if(b, NULL);
+   if (fallback)
+      nir_def_rewrite_uses(nir_instr_def(instr),
+                           nir_if_phi(b, nir_instr_def(copy), fallback));
+   nir_instr_remove(instr);
+}
+#endif
+
 #if PAN_ARCH < 9
 static nir_def *
 load_tex_size(nir_builder *b, nir_deref_instr *deref, enum glsl_sampler_dim dim,
@@ -579,6 +622,9 @@ load_tex_size(nir_builder *b, nir_deref_instr *deref, enum glsl_sampler_dim dim,
    nir_def *loaded_size;
    if (dim == GLSL_SAMPLER_DIM_BUF) {
       assert(PAN_ARCH < 9);
+#if PAN_ARCH == 7
+      return nir_channel(b, load_texel_limits(b, deref, ctx), 0);
+#endif
       nir_def *stride_size = load_resource_deref_desc(
          b, deref, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 8, 2, 32, ctx);
       loaded_size = nir_idiv(b, nir_channel(b, stride_size, 1),
@@ -604,8 +650,6 @@ load_tex_size(nir_builder *b, nir_deref_instr *deref, enum glsl_sampler_dim dim,
       loaded_size = nir_iadd_imm(b, nir_u2u32(b, tex_sz), 1);
    }
 
-   /* TODO/Bifrost: Null descriptors */
-   assert(PAN_ARCH < 9 && !ctx->null_descriptor_support);
 
    return loaded_size;
 }
@@ -615,6 +659,9 @@ load_img_size(nir_builder *b, nir_deref_instr *deref, enum glsl_sampler_dim dim,
               bool is_array, const struct lower_desc_ctx *ctx)
 {
    if (dim == GLSL_SAMPLER_DIM_BUF) {
+#if PAN_ARCH == 7
+      return nir_channel(b, load_texel_limits(b, deref, ctx), 0);
+#endif
       nir_def *stride_size = load_resource_deref_desc(
          b, deref, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 8, 2, 32, ctx);
       return nir_idiv(b, nir_channel(b, stride_size, 1),
@@ -674,8 +721,6 @@ load_tex_levels(nir_builder *b, nir_deref_instr *deref,
    nir_def *lod_count = nir_iand_imm(b, nir_ushr_imm(b, tex_word2, 16), 0x1f);
    nir_def *loaded_levels = nir_iadd_imm(b, lod_count, 1);
 
-   /* TODO/Bifrost: Null descriptors */
-   assert(PAN_ARCH < 9 && !ctx->null_descriptor_support);
 
    return loaded_levels;
 }
@@ -692,8 +737,6 @@ load_tex_samples(nir_builder *b, nir_deref_instr *deref,
    nir_def *sample_count = nir_iand_imm(b, nir_ushr_imm(b, tex_word3, 13), 0x7);
    nir_def *loaded_samples = nir_ishl(b, nir_imm_int(b, 1), sample_count);
 
-   /* TODO/Bifrost: Null descriptors */
-   assert(PAN_ARCH < 9 && !ctx->null_descriptor_support);
 
    return loaded_samples;
 }
@@ -934,6 +977,16 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, const struct lower_desc_ctx *ctx)
    int tex_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
    if (tex_src_idx >= 0) {
       nir_deref_instr *deref = nir_src_as_deref(tex->src[tex_src_idx].src);
+#if PAN_ARCH == 7
+      nir_def *valid = NULL, *fallback = NULL;
+      if (ctx->robust_texel_buffers && tex->sampler_dim == GLSL_SAMPLER_DIM_BUF &&
+          tex->op == nir_texop_txf) {
+         nir_def *limits = load_texel_limits(b, deref, ctx);
+         nir_def *coord = nir_channel(b, nir_get_tex_src(tex, nir_tex_src_coord), 0);
+         valid = nir_ult(b, nir_u2u32(b, coord), nir_channel(b, limits, 0));
+         fallback = texel_oob_value(b, &tex->def, tex->dest_type, limits);
+      }
+#endif
       nir_tex_instr_remove_src(tex, tex_src_idx);
 
       uint32_t set, binding, index_imm, max_idx;
@@ -962,6 +1015,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, const struct lower_desc_ctx *ctx)
          nir_tex_instr_add_src(tex, nir_tex_src_texture_offset,
                                nir_imul_imm(b, index_ssa, desc_stride));
       }
+#endif
+#if PAN_ARCH == 7
+      if (valid)
+         predicate_access(b, &tex->instr, valid, fallback);
 #endif
       progress = true;
    } else {
@@ -1023,13 +1080,38 @@ lower_img_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
          UNREACHABLE("Unsupported image query op");
       }
 
+      if (ctx->null_descriptor_support && dim != GLSL_SAMPLER_DIM_BUF) {
+         nir_def *size = load_resource_deref_desc(
+            b, deref, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12, 1, 32, ctx);
+         res = nir_bcsel(b, nir_ine_imm(b, size, 0), res,
+                         nir_imm_zero(b, res->num_components, res->bit_size));
+      }
       nir_def_replace(&intr->def, res);
       return true;
    }
 #endif
 
+#if PAN_ARCH == 7
+   nir_def *valid = NULL, *fallback = NULL;
+   if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF && ctx->robust_texel_buffers) {
+      nir_def *limits = load_texel_limits(b, deref, ctx);
+      nir_def *coord = nir_channel(b, intr->src[1].ssa, 0);
+      valid = nir_ult(b, nir_u2u32(b, coord), nir_channel(b, limits, 0));
+      if (intr->intrinsic == nir_intrinsic_image_deref_load)
+         fallback = texel_oob_value(b, &intr->def, nir_intrinsic_dest_type(intr), limits);
+   } else if (ctx->null_descriptor_support && nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF) {
+      nir_def *size = load_resource_deref_desc(b, deref, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12, 1, 32, ctx);
+      valid = nir_ine_imm(b, size, 0);
+   }
+   if (valid && !fallback && nir_intrinsic_infos[intr->intrinsic].has_dest)
+      fallback = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
+#endif
    nir_rewrite_image_intrinsic(intr, get_img_index(b, deref, ctx),
                                nir_image_intrinsic_type_default);
+#if PAN_ARCH == 7
+   if (valid)
+      predicate_access(b, &intr->instr, valid, fallback);
+#endif
 
    return true;
 }
@@ -1460,6 +1542,11 @@ panvk_per_arch(nir_lower_descriptors)(
          rs->uniform_buffers !=
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
          rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+      .robust_texel_buffers = PAN_ARCH == 7 &&
+         (rs->uniform_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT ||
+          rs->storage_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT ||
+          dev->vk.enabled_features.nullDescriptor ||
+          dev->vk.enabled_features.robustBufferAccess2),
       .null_descriptor_support = dev->vk.enabled_features.nullDescriptor,
    };
    bool progress = false;
@@ -1467,6 +1554,7 @@ panvk_per_arch(nir_lower_descriptors)(
 #if PAN_ARCH < 9
    ctx.ubo_addr_format = nir_address_format_32bit_index_offset;
    ctx.ssbo_addr_format =
+      (PAN_ARCH == 7 && rs->null_storage_buffer_descriptor) ||
       rs->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT
          ? nir_address_format_64bit_bounded_global
          : nir_address_format_64bit_global_32bit_offset;
@@ -1498,7 +1586,7 @@ panvk_per_arch(nir_lower_descriptors)(
    upload_shader_desc_info(dev, desc_info, &ctx.desc_info);
 
    NIR_PASS(progress, nir, nir_shader_instructions_pass,
-            lower_descriptors_instr, nir_metadata_control_flow, &ctx);
+            lower_descriptors_instr, PAN_ARCH == 7 ? nir_metadata_none : nir_metadata_control_flow, &ctx);
 
 out:
    _mesa_hash_table_u64_destroy(ctx.ht);

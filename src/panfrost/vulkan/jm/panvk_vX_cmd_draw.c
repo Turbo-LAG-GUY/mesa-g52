@@ -480,7 +480,7 @@ static void
 panvk_draw_emit_attrib_buf(
    const struct panvk_draw_data *draw,
    const struct vk_vertex_binding_state *buf_info, uint32_t stride,
-   const struct panvk_attrib_buf *buf,
+   const struct panvk_attrib_buf *buf, uint64_t zero_page,
    struct mali_attribute_buffer_packed *desc,
    struct libpan_draw_helper_attrib_buf_info *helper_buf_info)
 {
@@ -489,6 +489,15 @@ panvk_draw_emit_attrib_buf(
    unsigned divisor = draw->padded_vertex_count * buf_info->divisor;
    bool per_instance = buf_info->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
    struct mali_attribute_buffer_packed *buf_ext = &desc[1];
+
+   /* Read a single in-bounds zero element using the attribute's real format.
+    * Bifrost may supply alpha one for an out-of-bounds RGBA fetch.
+    */
+   if (!buf->address && zero_page) {
+      addr = zero_page;
+      size = 64;
+      stride = 0;
+   }
 
    /* In case of indirect draw, the descriptor will be patched at runtime */
    if (helper_buf_info != NULL) {
@@ -579,6 +588,11 @@ panvk_draw_emit_attrib(const struct panvk_draw_data *draw,
 
       uint32_t offset = attrib_info->offset + (buf->address & 63);
 
+      if (!buf->address) {
+         offset = 0;
+         per_instance = false;
+      }
+
       /* In case of indirect draw, the descriptor will be patched at runtime */
       if (helper_attrib_info != NULL) {
          helper_attrib_info->base_offset = offset;
@@ -646,13 +660,16 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
       attribs_infos = attribs_infos_storage.cpu;
    }
 
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   uint64_t zero_page = dev->null_descs.zero_bo ? dev->null_descs.zero_bo->addr.dev : 0;
+
    for (unsigned i = 0; i < num_vbs; i++) {
       if (vi->bindings_valid & BITFIELD_BIT(i)) {
          struct libpan_draw_helper_attrib_buf_info *helper_buf_info =
             bufs_infos ? &bufs_infos[i] : NULL;
          panvk_draw_emit_attrib_buf(draw, &vi->bindings[i],
                                     dyns->vi_binding_strides[i],
-                                    &cmdbuf->state.gfx.vb.bufs[i],
+                                    &cmdbuf->state.gfx.vb.bufs[i], zero_page,
                                     &attrib_buf_descs[i * 2], helper_buf_info);
       } else {
          memset(&attrib_buf_descs[i * 2], 0, sizeof(*attrib_buf_descs) * 2);
@@ -1541,6 +1558,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
             .gpu;
       const struct panlib_draw_index_minmax_search_helper_args args = {
          .index_buffer_ptr = draw->info.index.buffer_dev_addr,
+         .bound_indices = draw->info.index.buffer_size / draw->info.index.index_size,
          .cmd = draw->info.indirect.buffer_dev_addr,
          .min_ptr =
             index_min_max_res_ptr +
@@ -1572,7 +1590,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
 
       const uint32_t index_count =
          draw->info.index.buffer_size / draw->info.index.index_size;
-      uint32_t wg_count = DIV_ROUND_UP(index_count, 65536);
+      uint32_t wg_count = MAX2(1, DIV_ROUND_UP((uint64_t)index_count, 65536));
       assert(wg_count <= 65536);
 
       panlib_draw_index_minmax_search_helper_struct(
@@ -1631,6 +1649,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
             .cmd = draw->info.indirect.buffer_dev_addr,
             .heap = panvk_priv_mem_dev_addr(dev->poly_heap.state),
             .index_buffer_ptr = draw->info.index.buffer_dev_addr,
+         .bound_indices = draw->info.index.buffer_size / draw->info.index.index_size,
             .index_min_max_res = index_min_max_res_ptr,
             .index_size = draw->info.index.index_size,
             .primitive_vertex_count =
@@ -1847,13 +1866,7 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
 
-   /* Because we don't currently advertise nullDescriptor for JM, it is only
-    * valid to draw with a null index buffer if the draw accesses 0 indices.
-    * For direct draws, this is covered by checks on instancedCount and
-    * indexCount. For indirect draws we need to add an additional check, under
-    * the assumption that if the index buffer is null, the draw must be empty.
-    */
-   if (drawCount == 0 || cmdbuf->state.gfx.ib.size == 0)
+   if (drawCount == 0 || !cmdbuf->state.gfx.ib.index_size)
       return;
 
    /* We cannot support arbitrary draw count on JM */

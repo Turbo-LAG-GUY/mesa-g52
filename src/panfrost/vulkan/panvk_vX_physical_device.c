@@ -25,6 +25,7 @@
 #include "panvk_physical_device.h"
 #include "panvk_wsi.h"
 
+#include "util/u_debug.h"
 #include "pan_format.h"
 #include "pan_props.h"
 
@@ -206,7 +207,8 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_queue_family_foreign = true,
       .EXT_rasterization_order_attachment_access = PAN_ARCH >= 10,
       .EXT_rgba10x6_formats = PAN_ARCH >= 11,
-      .EXT_robustness2 = PAN_ARCH >= 10,
+      .EXT_robustness2 = PAN_ARCH >= 10 ||
+         (PAN_ARCH == 7 && debug_get_bool_option("PANVK_G52_ROBUSTNESS2", false)),
       .EXT_sampler_filter_minmax = PAN_ARCH >= 10,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
@@ -639,9 +641,11 @@ panvk_per_arch(get_physical_device_features)(
       .pipelineExecutableInfo = true,
 
       /* VK_KHR_robustness2 */
-      .robustBufferAccess2 = PAN_ARCH >= 11,
+      .robustBufferAccess2 = PAN_ARCH >= 11 ||
+         (PAN_ARCH == 7 && debug_get_bool_option("PANVK_G52_ROBUSTNESS2", false)),
       .robustImageAccess2 = false,
-      .nullDescriptor = PAN_ARCH >= 10,
+      .nullDescriptor = PAN_ARCH >= 10 ||
+         (PAN_ARCH == 7 && debug_get_bool_option("PANVK_G52_ROBUSTNESS2", false)),
 
       /* VK_EXT_shader_tile_image */
       .shaderTileImageColorReadAccess = PAN_ARCH >= 9,

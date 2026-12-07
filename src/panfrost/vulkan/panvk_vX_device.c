@@ -37,6 +37,8 @@
 #include "kmod/pan_kmod.h"
 #include "util/os_file.h"
 #include "util/u_printf.h"
+#include "pan_buffer.h"
+#include "pan_format.h"
 #include "pan_props.h"
 #include "pan_samples.h"
 #include "poly/geometry.h"
@@ -447,6 +449,54 @@ cleanup_va_heaps(struct panvk_device *device)
       util_vma_heap_finish(&device->as.heaps[i].heap);
 }
 
+#if PAN_ARCH == 7
+/* Based on JimVulkan/mesa-unified-drivers (MIT, Copyright 2026 XclipseTools).
+ * The zero page serves reads. Storage descriptors have zero writable range.
+ */
+static VkResult
+panvk_init_null_descs(struct panvk_device *dev)
+{
+   VkResult result = panvk_priv_bo_create(dev, 4096, 0,
+      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, "Null descriptor zero page",
+      &dev->null_descs.zero_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct panvk_priv_bo *bo = dev->null_descs.zero_bo;
+   memset(bo->addr.host, 0, 4096);
+   panvk_priv_bo_flush(bo, 0, 4096);
+
+   struct mali_attribute_buffer_packed img[2];
+   pan_pack(&img[0], ATTRIBUTE_BUFFER, cfg) {
+      cfg.type = MALI_ATTRIBUTE_TYPE_3D_LINEAR;
+      cfg.pointer = bo->addr.dev;
+      cfg.stride = 4u | ((uint32_t)MALI_PACK_FMT(RGBA8_UNORM, 0000, L) << 10);
+      cfg.size = 0;
+   }
+   pan_cast_and_pack(&img[1], ATTRIBUTE_BUFFER_CONTINUATION_3D, cfg) {
+      cfg.s_dimension = cfg.t_dimension = cfg.r_dimension = 1;
+      cfg.row_stride = 4;
+   }
+   STATIC_ASSERT(sizeof(img) == sizeof(dev->null_descs.img));
+   memcpy(dev->null_descs.img, img, sizeof(img));
+
+   struct {
+      struct mali_attribute_buffer_packed buffer;
+      struct mali_attribute_packed attrib;
+      uint32_t padding[2];
+   } texel = {0};
+   const struct pan_buffer_view view = {
+      .format = PIPE_FORMAT_R32G32B32A32_UINT,
+      .base = bo->addr.dev,
+      .width_el = 0,
+   };
+   GENX(pan_buffer_texture_emit)(&view, &texel.buffer, &texel.attrib);
+   STATIC_ASSERT(sizeof(texel) == sizeof(dev->null_descs.texel));
+   memcpy(dev->null_descs.texel, &texel, sizeof(texel));
+   return VK_SUCCESS;
+}
+#endif
+
 VkResult
 panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
                               const VkDeviceCreateInfo *pCreateInfo,
@@ -654,6 +704,14 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    if (result != VK_SUCCESS)
       goto err_free_draw_ctx;
 
+#if PAN_ARCH == 7
+   if (device->vk.enabled_features.nullDescriptor) {
+      result = panvk_init_null_descs(device);
+      if (result != VK_SUCCESS)
+         goto err_finish_queues;
+   }
+#endif
+
    for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
       const VkDeviceQueueCreateInfo *queue_create =
          &pCreateInfo->pQueueCreateInfos[i];
@@ -700,6 +758,7 @@ err_free_precomp:
 err_free_priv_bos:
    if (device->printf.bo)
       u_printf_destroy(&device->printf.ctx);
+   panvk_priv_bo_unref(device->null_descs.zero_bo);
    panvk_priv_bo_unref(device->printf.bo);
    panvk_priv_bo_unref(device->tiler_oom.handlers_bo);
    panvk_priv_bo_unref(device->sample_positions);
@@ -749,6 +808,7 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    vk_pipeline_cache_destroy(device->vk.mem_cache, NULL);
    pan_kmod_bo_put(device->sparse_mem.blackhole);
    u_printf_destroy(&device->printf.ctx);
+   panvk_priv_bo_unref(device->null_descs.zero_bo);
    panvk_priv_bo_unref(device->printf.bo);
    panvk_priv_bo_unref(device->tiler_oom.handlers_bo);
    panvk_pool_free_mem(&device->poly_heap.state);

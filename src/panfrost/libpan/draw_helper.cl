@@ -516,7 +516,7 @@ panlib_draw_indirect_helper(
 KERNEL(1)
 panlib_draw_indexed_indirect_helper(
    global VkDrawIndexedIndirectCommand *cmd, global uint8_t *index_buffer_ptr,
-   global struct libpan_draw_helper_index_min_max_result *index_min_max_res,
+   uint32_t bound_indices, global struct libpan_draw_helper_index_min_max_result *index_min_max_res,
    uint32_t index_size, uint32_t primitive_vertex_count,
    uint32_t attrib_bufs_valid, uint32_t attribs_valid,
    global struct poly_heap *heap,
@@ -534,7 +534,29 @@ panlib_draw_indexed_indirect_helper(
    const uint32_t first_instance = cmd->firstInstance;
    const uint32_t instance_count = cmd->instanceCount;
    const int32_t vertex_offset = cmd->vertexOffset;
-   const uint32_t min_vertex = index_min_max_res->min;
+   /* Bifrost's tiler takes a pointer to the index stream without its size.
+    * Materialize just the requested stream when a draw crosses the binding.
+    * A firstIndex beyond the end gives an entirely zero stream.
+    */
+   uint32_t valid_count = min(index_count, bound_indices - min(first_index, bound_indices));
+   uint32_t index_offset = first_index;
+   if (instance_count && valid_count < index_count) {
+      uint64_t size = (uint64_t)index_count * index_size;
+      if (size >= heap->size)
+         abort();
+      global uint8_t *padded = poly_heap_alloc(heap, (uint32_t)size, 64);
+      global uint8_t *src = index_buffer_ptr;
+      if (valid_count)
+         src += (uint64_t)first_index * index_size;
+      uint32_t valid_bytes = valid_count * index_size;
+      for (uint32_t i = 0; i < valid_bytes; ++i)
+         padded[i] = src[i];
+      for (uint32_t i = valid_bytes; i < size; ++i)
+         padded[i] = 0;
+      index_buffer_ptr = padded;
+      index_offset = 0;
+   }
+   const uint32_t min_vertex = valid_count < index_count ? 0 : index_min_max_res->min;
    const uint32_t max_vertex = index_min_max_res->max;
    const uint32_t vertex_range = max_vertex - min_vertex + 1;
 
@@ -544,7 +566,7 @@ panlib_draw_indexed_indirect_helper(
       .tiler_job = tiler_job,
 
       .index.size = index_size,
-      .index.offset = first_index,
+      .index.offset = index_offset,
       .vertex.base = vertex_offset,
       .vertex.raw_offset = min_vertex + vertex_offset,
       .vertex.count = index_count,
@@ -580,6 +602,7 @@ panlib_draw_indexed_indirect_helper(
 KERNEL(64)
 panlib_draw_index_minmax_search_helper(global uint8_t *index_buffer_ptr,
                                        global VkDrawIndexedIndirectCommand *cmd,
+                                       uint32_t bound_indices,
                                        global atomic_uint *min_ptr,
                                        global atomic_uint *max_ptr,
                                        uint32_t index_bytes_log2__3,
@@ -590,7 +613,7 @@ panlib_draw_index_minmax_search_helper(global uint8_t *index_buffer_ptr,
 
    const uint32_t index_bit_size = (1 << index_bytes_log2__3) * 8;
    const uint32_t start = cmd->firstIndex;
-   const uint32_t index_count = cmd->indexCount;
+   const uint32_t index_count = min(cmd->indexCount, bound_indices - min(start, bound_indices));
 
    uint32_t base_idx = cl_global_id.x * max_count_per_thread;
 

@@ -147,6 +147,11 @@ struct panvk_device {
    };
 
    int drm_fd;
+   /* Emulated Bifrost null descriptors. Only allocated for nullDescriptor. */
+   struct {
+      struct panvk_priv_bo *zero_bo;
+      uint32_t img[8], texel[8];
+   } null_descs;
 };
 
 VK_DEFINE_HANDLE_CASTS(panvk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
