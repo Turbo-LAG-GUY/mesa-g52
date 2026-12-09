@@ -1416,6 +1416,10 @@ panvk_compile_shader(struct panvk_device *dev,
 
    switch (info->stage) {
    case MESA_SHADER_VERTEX: {
+      panvk_lower_nir(dev, info->nir, info->set_layout_count,
+                      info->set_layouts, info->robustness,
+                      state, &shader->desc_info, false);
+
       const enum panvk_vs_variant last_variant = PANVK_VS_VARIANT_HW;
       for (enum panvk_vs_variant v = 0; v <= last_variant; v++) {
          struct panvk_shader_variant *variant = &shader->variants[v];
@@ -1426,10 +1430,6 @@ panvk_compile_shader(struct panvk_device *dev,
          const bool clone_nir = (v != last_variant);
          nir_shader *nir =
             clone_nir ? nir_shader_clone(NULL, info->nir) : info->nir;
-
-         panvk_lower_nir(dev, nir, info->set_layout_count,
-                         info->set_layouts, info->robustness,
-                         state, &shader->desc_info, false);
 
 #if PAN_ARCH >= 10 && PAN_ARCH < 14
          if (inputs.view_mask) {
