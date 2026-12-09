@@ -171,6 +171,9 @@ struct panvk_graphics_sysvals {
     */
    int32_t layer_id;
 
+   aligned_u64 poly_vertex_params_addr;
+   aligned_u64 attribute_rate_table_addr;
+
    struct {
       aligned_u64 sets[PANVK_DESC_TABLE_GFX_COUNT];
    } desc;
@@ -440,6 +443,8 @@ struct panvk_shader_variant {
 enum panvk_vs_variant {
    /* Hardware vertex shader, when next stage is fragment */
    PANVK_VS_VARIANT_HW,
+   /* Software vertex shader (GPU compute job), when next stage is a geometry shader */
+   PANVK_VS_VARIANT_SW,
 
    PANVK_VS_VARIANTS,
 };
@@ -463,6 +468,7 @@ panvk_shader_num_variants(mesa_shader_stage stage)
 
 static const char *panvk_vs_shader_variant_name[] = {
    [PANVK_VS_VARIANT_HW] = NULL,
+   [PANVK_VS_VARIANT_SW] = "sw",
 };
 
 static const char *
