@@ -166,6 +166,13 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
          util_bitcount(view_mask) :
          batch->fb.layer_count;
 
+      /* With no bound attachments the other layers have nothing to store, load or clear.
+       * When no draws write to gl_Layer, everything goes to layer 0, so the fragment job runs once.
+       */
+      if (!render->bound_attachments && view_mask == 0 &&
+          !batch->fb.draws_use_layers)
+         enabled_layer_count = 1;
+
       const bool has_zs_ext = pan_fb_has_zs(&render->fb.layout);
       for (uint32_t i = 0; i < enabled_layer_count; i++) {
          uint32_t layer_id = (view_mask != 0) ? u_bit_scan(&view_mask) : i;

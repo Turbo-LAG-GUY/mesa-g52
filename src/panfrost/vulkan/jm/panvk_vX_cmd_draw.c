@@ -1342,6 +1342,11 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    if (result != VK_SUCCESS)
       return result;
 
+   /* If the vertex shader uses gl_Layer, we need to set the flag so that the
+    * fragment jobs will be emitted with the correct number of layers. */
+   if (shader_uses_sysval(vs, graphics, layer_id)) {
+      batch->fb.draws_use_layers = true;
+   }
    return VK_SUCCESS;
 }
 
