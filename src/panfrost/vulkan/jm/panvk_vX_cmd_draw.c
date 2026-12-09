@@ -1409,6 +1409,24 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
    return VK_SUCCESS;
 }
 
+/* The driver repeats a draw for each layer when the vertex shader writes to gl_Layer.
+ * Otherwise everything goes to layer 0, so we only draw once. */
+static uint32_t
+draw_layer_count(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *vs)
+{
+   uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
+
+   if (view_mask) {
+      return util_bitcount(view_mask);
+   }
+
+   if (shader_uses_sysval(vs, graphics, layer_id)) {
+      return cmdbuf->state.gfx.render.layer_count;
+   }
+
+   return 1;
+}
+
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
@@ -1451,9 +1469,8 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
    uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
    assert(view_mask == 0 || util_bitcount(view_mask) <= batch->fb.layer_count);
-   uint32_t enabled_layer_count = view_mask
-                                     ? util_bitcount(view_mask)
-                                     : cmdbuf->state.gfx.render.layer_count;
+
+   uint32_t enabled_layer_count = draw_layer_count(cmdbuf, vs);
 
    for (uint32_t i = 0; i < enabled_layer_count; i++) {
       const uint32_t layer = (view_mask != 0) ? u_bit_scan(&view_mask) : i;
@@ -1526,9 +1543,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
 
    uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
    assert(view_mask == 0 || util_bitcount(view_mask) <= batch->fb.layer_count);
-   uint32_t enabled_layer_count = view_mask
-                                     ? util_bitcount(view_mask)
-                                     : cmdbuf->state.gfx.render.layer_count;
+   const uint32_t enabled_layer_count = draw_layer_count(cmdbuf, vs);
 
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
    uint64_t index_min_max_res_ptr = 0;
