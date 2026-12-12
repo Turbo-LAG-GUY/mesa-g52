@@ -21,6 +21,7 @@
 #include "panvk_sampler.h"
 #include "panvk_shader.h"
 
+#include "poly/nir/poly_nir.h"
 #include "spirv/nir_spirv.h"
 #include "util/memstream.h"
 #include "util/mesa-blake3.h"
@@ -102,6 +103,9 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
    case nir_intrinsic_load_raw_vertex_offset:
       val = load_sysval(b, graphics, bit_size, vs.raw_vertex_offset);
       break;
+   case nir_intrinsic_load_vertex_param_buffer_poly:
+      val = load_sysval(b, graphics, bit_size, poly_vertex_params_addr);
+      break;
    case nir_intrinsic_load_layer_id:
       assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
       val = load_sysval(b, graphics, bit_size, layer_id);
@@ -146,7 +150,7 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
       /* TODO: We only implement single-draw direct and indirect draws, so this
        * is sufficient. We'll revisit this when we get around to implementing
        * multidraw. */
-      assert(b->shader->info.stage == MESA_SHADER_VERTEX);
+      assert(b->shader->info.stage == MESA_SHADER_VERTEX || b->shader->info.stage == MESA_SHADER_COMPUTE);
       val = nir_imm_int(b, 0);
       break;
 
@@ -954,7 +958,7 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
 }
 
 static void
-panvk_lower_nir_io(nir_shader *nir)
+panvk_lower_nir_io(nir_shader *nir, bool lower_mediump_io)
 {
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
@@ -969,7 +973,9 @@ panvk_lower_nir_io(nir_shader *nir)
     */
    NIR_PASS(_, nir, nir_opt_constant_folding);
 
-   pan_nir_lower_mediump_io(nir);
+   if (lower_mediump_io) {
+      pan_nir_lower_mediump_io(nir);
+   }
 }
 
 static VkResult
@@ -1377,6 +1383,67 @@ panvk_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
 
 static const struct vk_shader_ops panvk_shader_ops;
 
+static bool
+restore_vertex_id_for_sw_vs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   if (intr->intrinsic == nir_intrinsic_load_raw_vertex_id) {
+      nir_def *vertex_id = nir_load_vertex_id(b);
+      nir_def_replace(&intr->def, vertex_id);
+      return true;
+   } else if (intr->intrinsic == nir_intrinsic_load_raw_vertex_offset) {
+      nir_def *zero = nir_imm_int(b, 0);
+      nir_def_replace(&intr->def, zero);
+      return true;
+   }
+   return false;
+}
+
+static bool
+lower_sw_vs_output_ids(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   if (intr->intrinsic == nir_intrinsic_load_vertex_id_zero_base) {
+      nir_def *global_invocation_id = nir_load_global_invocation_id(b, 32);
+      nir_def *vertex_id_zero_base = nir_channel(b, global_invocation_id, 0);
+      nir_def_replace(&intr->def, vertex_id_zero_base);
+      return true;
+   } else if (intr->intrinsic == nir_intrinsic_load_instance_id) {
+      nir_def *global_invocation_id = nir_load_global_invocation_id(b, 32);
+      nir_def *instance_id = nir_channel(b, global_invocation_id, 1);
+      nir_def_replace(&intr->def, instance_id);
+      return true;
+   }
+   return false;
+}
+
+static void
+panvk_nir_lower_vs_to_cs(nir_shader *nir, uint64_t *inputs_read_out,
+                         uint64_t *outputs_written_out)
+{
+   /* Using the mesa vector to scalar pass */
+   NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
+   /* Implementation for lowering VS to CS */
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   *inputs_read_out = nir->info.inputs_read;
+   *outputs_written_out = nir->info.outputs_written;
+   /* Restore vertex_id and vertex_offset for SW VS */
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, restore_vertex_id_for_sw_vs, nir_metadata_control_flow, NULL);
+   /* TODO: Implement SW load_input -> load_attr_pan pass here later */
+   NIR_PASS(_, nir, nir_opt_cse);
+   NIR_PASS(_, nir, poly_nir_lower_sw_vs);
+   NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
+   NIR_PASS(_, nir, poly_nir_lower_sysvals);
+   /* Now to mark the lowered shader as compute */
+   nir->info.stage = MESA_SHADER_COMPUTE;
+   memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+   nir->xfb_info = NULL;
+   nir->info.workgroup_size[0] = 1;
+   nir->info.workgroup_size[1] = 1;
+   nir->info.workgroup_size[2] = 1;
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sw_vs_output_ids, nir_metadata_control_flow, NULL);
+}
+
 static VkResult
 panvk_compile_shader(struct panvk_device *dev,
                      struct vk_shader_compile_info *info,
@@ -1420,7 +1487,11 @@ panvk_compile_shader(struct panvk_device *dev,
                       info->set_layouts, info->robustness,
                       state, &shader->desc_info, false);
 
-      const enum panvk_vs_variant last_variant = PANVK_VS_VARIANT_HW;
+      enum panvk_vs_variant last_variant = PANVK_VS_VARIANT_HW;
+      if (info->next_stage_mask & VK_SHADER_STAGE_GEOMETRY_BIT) {
+         last_variant = PANVK_VS_VARIANT_SW;
+      }
+
       for (enum panvk_vs_variant v = 0; v <= last_variant; v++) {
          struct panvk_shader_variant *variant = &shader->variants[v];
 
@@ -1466,15 +1537,23 @@ panvk_compile_shader(struct panvk_device *dev,
                var->data.location - VERT_ATTRIB_GENERIC0;
          }
          nir_assign_io_var_locations(nir, nir_var_shader_out);
-         panvk_lower_nir_io(nir);
+         panvk_lower_nir_io(nir, v == PANVK_VS_VARIANT_HW);
          /* This somehow folds the location for multi-slot nir_load/nir_store */
          NIR_PASS(_, nir, nir_opt_constant_folding);
 
          struct pan_varying_layout varying_layout;
+         uint64_t inputs_read_out = 0;
+         uint64_t outputs_written_out = 0;
          if (v == PANVK_VS_VARIANT_HW) {
             pan_varying_collect_formats(&varying_layout, nir, PAN_ARCH);
             pan_build_varying_layout_compact(&varying_layout, nir, PAN_ARCH);
             inputs.varying_layout = &varying_layout;
+         } else {
+            /* The SW variant is lowered to a compute shader, no varyings. */
+            inputs.varying_layout = NULL;
+
+            /* Lower the SW variant to a compute shader. */
+            panvk_nir_lower_vs_to_cs(nir, &inputs_read_out, &outputs_written_out);
          }
 
          variant->own_bin = true;
@@ -1490,6 +1569,21 @@ panvk_compile_shader(struct panvk_device *dev,
          if (result != VK_SUCCESS) {
             panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
             return result;
+         }
+
+         if (v == PANVK_VS_VARIANT_SW) {
+            /* panvk_compile_nir() saw a compute shader, so restore the VS
+             * values the draw needs.
+             */
+            variant->info.outputs_written = outputs_written_out;
+            variant->info.attribute_count = util_last_bit(
+               (inputs_read_out & VERT_BIT_GENERIC_ALL) >> VERT_ATTRIB_GENERIC0);
+#if PAN_ARCH < 9
+            if (shader->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG])
+               variant->info.attribute_count =
+                  MAX_VS_ATTRIBS +
+                  shader->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG];
+#endif
          }
       }
       break;
@@ -1526,7 +1620,7 @@ panvk_compile_shader(struct panvk_device *dev,
                       info->robustness, state, &shader->desc_info, false);
 
       nir_assign_io_var_locations(nir, nir_var_shader_out);
-      panvk_lower_nir_io(nir);
+      panvk_lower_nir_io(nir, true);
 
       /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
        * to a driver-provided FAU instead of using the blend descriptors
