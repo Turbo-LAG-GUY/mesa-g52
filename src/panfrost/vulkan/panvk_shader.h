@@ -514,6 +514,18 @@ panvk_shader_hw_variant(const struct panvk_shader *shader)
    return &shader->variants[0];
 }
 
+static const struct panvk_shader_variant *
+panvk_shader_sw_variant(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_VERTEX)
+      return NULL;
+
+   const struct panvk_shader_variant *variant =
+      &shader->variants[PANVK_VS_VARIANT_SW];
+
+   return panvk_priv_mem_check_alloc(variant->code_mem) ? variant : NULL;
+}
+
 static inline uint64_t
 panvk_shader_variant_get_dev_addr(const struct panvk_shader_variant *shader)
 {

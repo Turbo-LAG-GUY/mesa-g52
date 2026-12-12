@@ -37,6 +37,8 @@
 #include "pan_props.h"
 #include "pan_shader.h"
 
+#include "poly/geometry.h"
+
 #include "vk_format.h"
 #include "vk_meta.h"
 #include "vk_pipeline_layout.h"
@@ -80,6 +82,15 @@ struct panvk_draw_data {
       uint64_t attribs;
       uint64_t attrib_bufs;
    } indirect_info;
+
+   /* Direct draws only; vertex_count is 0 for indirect draws. */
+   struct {
+      uint32_t vertex_count;   /* vertexCount, or indexCount */
+      uint32_t instance_count;
+      int32_t first_vertex;    /* firstVertex, or vertexOffset */
+      uint32_t base_instance;
+      uint32_t first_index;
+   } sw;
 };
 
 static bool
@@ -704,6 +715,102 @@ panvk_draw_prepare_attributes(struct panvk_cmd_buffer *cmdbuf,
       cmdbuf->state.gfx.vs.indirect_attrib_bufs_infos;
 }
 
+static VkResult
+panvk_draw_prepare_sw_attribs(struct panvk_cmd_buffer *cmdbuf,
+                              struct panvk_draw_data *draw,
+                              const struct panvk_shader_variant *sw,
+                              uint64_t *attrib_bufs_gpu,
+                              uint64_t *attribs_gpu,
+                              uint64_t *rates_gpu)
+{
+   const struct vk_dynamic_graphics_state *dyns =
+      &cmdbuf->vk.dynamic_graphics_state;
+   const struct vk_vertex_input_state *vi = dyns->vi;
+   unsigned num_vbs = util_last_bit(vi->bindings_valid);
+   unsigned attrib_buf_count = 2 * num_vbs + 1;
+   unsigned attrib_count =
+      MAX2(util_last_bit(vi->attributes_valid), sw->info.attribute_count);
+
+   struct pan_ptr bufs = panvk_cmd_alloc_desc_array(
+      cmdbuf, attrib_buf_count, ATTRIBUTE_BUFFER);
+   struct pan_ptr attribs =
+      panvk_cmd_alloc_desc_array(cmdbuf, attrib_count, ATTRIBUTE);
+   struct pan_ptr rates = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(struct panvk_sw_vs_attrib_rates), 4);
+
+   if (!bufs.gpu || (attrib_count && !attribs.gpu) || !rates.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   memset(rates.cpu, 0, sizeof(struct panvk_sw_vs_attrib_rates));
+
+   struct mali_attribute_buffer_packed *attrib_buf_descs = bufs.cpu;
+   for (unsigned i = 0; i < num_vbs; i++) {
+      struct mali_attribute_buffer_packed *desc = &attrib_buf_descs[i * 2];
+
+      if (vi->bindings_valid & BITFIELD_BIT(i)) {
+         const struct panvk_attrib_buf *buf = &cmdbuf->state.gfx.vb.bufs[i];
+         uint64_t addr = buf->address & ~63ULL;
+         unsigned size = buf->size + (buf->address & 63);
+
+         pan_pack(desc, ATTRIBUTE_BUFFER, cfg) {
+            cfg.type = MALI_ATTRIBUTE_TYPE_1D;
+            cfg.stride = dyns->vi_binding_strides[i];
+            cfg.pointer = addr;
+            cfg.size = size;
+         }
+
+         memset(&desc[1], 0, pan_size(ATTRIBUTE_BUFFER));
+      } else {
+         memset(desc, 0, pan_size(ATTRIBUTE_BUFFER) * 2);
+      }
+   }
+
+   memset(&attrib_buf_descs[attrib_buf_count - 1], 0,
+          pan_size(ATTRIBUTE_BUFFER));
+
+   struct mali_attribute_packed *attrib_descs = attribs.cpu;
+   struct panvk_sw_vs_attrib_rates *rate_table = rates.cpu;
+   for (unsigned i = 0; i < attrib_count; i++) {
+      if (vi->attributes_valid & BITFIELD_BIT(i)) {
+         const struct vk_vertex_attribute_state *attrib_info =
+            &vi->attributes[i];
+         unsigned binding_idx = attrib_info->binding;
+         const struct vk_vertex_binding_state *binding =
+            &vi->bindings[binding_idx];
+         const struct panvk_attrib_buf *buf =
+            &cmdbuf->state.gfx.vb.bufs[binding_idx];
+         unsigned stride = dyns->vi_binding_strides[binding_idx];
+         bool per_instance =
+            binding->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
+         enum pipe_format format =
+            vk_format_to_pipe_format(attrib_info->format);
+         uint32_t offset = attrib_info->offset + (buf->address & 63);
+
+         if (per_instance) {
+            offset += draw->sw.base_instance * stride;
+            rate_table->per_instance |= BITFIELD_BIT(i);
+            rate_table->divisor[i] = binding->divisor;
+         }
+
+         pan_pack(&attrib_descs[i], ATTRIBUTE, cfg) {
+            cfg.buffer_index = binding_idx * 2;
+            cfg.offset_enable = true;
+            cfg.format = GENX(pan_format_from_pipe_format)(format)->hw;
+            cfg.offset = offset;
+         }
+      } else {
+         pan_pack(&attrib_descs[i], ATTRIBUTE, cfg)
+            cfg.format = MALI_PACK_FMT(CONSTANT, 0000, L);
+      }
+   }
+
+   *attrib_bufs_gpu = bufs.gpu;
+   *attribs_gpu = attribs.gpu;
+   *rates_gpu = rates.gpu;
+
+   return VK_SUCCESS;
+}
+
 static void
 panvk_emit_viewport(struct panvk_cmd_buffer *cmdbuf,
                     struct mali_viewport_packed *vpd)
@@ -1183,6 +1290,115 @@ panvk_cmd_prepare_draw_link_shaders(struct panvk_cmd_buffer *cmd)
 }
 
 static VkResult
+panvk_draw_prepare_sw_vs_job(struct panvk_cmd_buffer *cmdbuf,
+                             struct panvk_draw_data *draw,
+                             uint64_t output_buffer, struct pan_ptr *job)
+{
+   *job = (struct pan_ptr){0};
+
+   if (!draw->sw.vertex_count || !draw->sw.instance_count)
+      return VK_SUCCESS;
+
+   /* Vertex and instance counts share the invocation's 32-bit packed word. */
+   unsigned invocation_bits =
+      util_logbase2_ceil(draw->sw.vertex_count) +
+      util_logbase2_ceil(draw->sw.instance_count);
+   if (invocation_bits >= 32) {
+      /* TODO: split large draws so the SW VS job can still be dispatched. */
+      return VK_SUCCESS;
+   }
+
+   const struct panvk_shader_variant *sw =
+      panvk_shader_sw_variant(cmdbuf->state.gfx.vs.shader);
+   assert(sw);
+
+   uint64_t attrib_bufs_gpu, attribs_gpu, rates_gpu;
+   VkResult result = panvk_draw_prepare_sw_attribs(
+      cmdbuf, draw, sw, &attrib_bufs_gpu, &attribs_gpu, &rates_gpu);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct pan_ptr params = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(struct poly_vertex_params), 8);
+   if (!params.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   struct poly_vertex_params *vp = params.cpu;
+   poly_vertex_params_init(vp, sw->info.outputs_written,
+                           (uint32_t[]){1, 1, 1});
+   poly_vertex_params_set_draw(vp, draw->sw.vertex_count,
+                               draw->sw.instance_count);
+
+   if (draw->info.index.index_size) {
+      uint32_t index_size = draw->info.index.index_size;
+      uint32_t index_range = poly_index_buffer_range_el(
+         draw->info.index.buffer_size / index_size, draw->sw.first_index);
+
+      vp->index_buffer =
+         index_range
+            ? draw->info.index.buffer_dev_addr +
+                 draw->sw.first_index * index_size
+            : PAN_SHADER_OOB_ADDRESS;
+      vp->index_size_B = index_size;
+      vp->index_buffer_range_el = index_range;
+   }
+
+   vp->output_buffer = output_buffer;
+
+   int32_t first_vertex = cmdbuf->state.gfx.sysvals.vs.first_vertex;
+   int32_t base_instance = cmdbuf->state.gfx.sysvals.vs.base_instance;
+   cmdbuf->state.gfx.sysvals.poly_vertex_params_addr = params.gpu;
+   cmdbuf->state.gfx.sysvals.attribute_rate_table_addr = rates_gpu;
+   cmdbuf->state.gfx.sysvals.vs.first_vertex = draw->sw.first_vertex;
+   cmdbuf->state.gfx.sysvals.vs.base_instance = draw->sw.base_instance;
+
+   struct pan_ptr push;
+   result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
+      cmdbuf, sw, &push, 1);
+   cmdbuf->state.gfx.sysvals.vs.first_vertex = first_vertex;
+   cmdbuf->state.gfx.sysvals.vs.base_instance = base_instance;
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   batch->tlsinfo.tls.size = MAX2(sw->info.tls_size, batch->tlsinfo.tls.size);
+
+   struct pan_ptr job_ptr = panvk_cmd_alloc_desc(cmdbuf, COMPUTE_JOB);
+   if (!job_ptr.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   pan_pack_work_groups_compute(
+      pan_section_ptr(job_ptr.cpu, COMPUTE_JOB, INVOCATION),
+      draw->sw.vertex_count, draw->sw.instance_count, 1, 1, 1, 1, false,
+      false);
+
+   pan_section_pack(job_ptr.cpu, COMPUTE_JOB, PARAMETERS, cfg) {
+      cfg.job_task_split = util_logbase2_ceil(1 + 1) +
+                           util_logbase2_ceil(1 + 1) +
+                           util_logbase2_ceil(1 + 1);
+   }
+
+   pan_section_pack(job_ptr.cpu, COMPUTE_JOB, DRAW, cfg) {
+      cfg.state = panvk_priv_mem_dev_addr(sw->rsd);
+      cfg.attributes = attribs_gpu;
+      cfg.attribute_buffers = attrib_bufs_gpu;
+      cfg.thread_storage = draw->tls;
+      cfg.uniform_buffers =
+         cmdbuf->state.gfx.vs.desc.tables[PANVK_BIFROST_DESC_TABLE_UBO];
+      cfg.push_uniforms = push.gpu;
+      cfg.textures =
+         cmdbuf->state.gfx.vs.desc.tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
+      cfg.samplers =
+         cmdbuf->state.gfx.vs.desc.tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
+   }
+
+   util_dynarray_append(&batch->jobs, job_ptr.cpu);
+   *job = job_ptr;
+
+   return VK_SUCCESS;
+}
+
+static VkResult
 prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
    struct panvk_batch *batch = cmdbuf->cur_batch;
@@ -1199,9 +1415,10 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
    /* There are only 16 bits in the descriptor for the job ID. Each job has a
     * pilot shader dealing with descriptor copies, and we need one
-    * <vertex,tiler> pair per draw.
+    * <vertex,tiler> pair per draw, plus one optional SW VS job.
     */
-   if (batch->vtc_jc.job_index + (4 * cmdbuf->state.gfx.render.layer_count) >=
+   if (batch->vtc_jc.job_index +
+          (1 + 4 * cmdbuf->state.gfx.render.layer_count) >=
        UINT16_MAX) {
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
@@ -1775,6 +1992,12 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
    assert(firstInstance < INT32_MAX);
 
    struct panvk_draw_data draw = {
+      .sw = {
+         .base_instance = firstInstance,
+         .first_vertex = firstVertex,
+         .vertex_count = vertexCount,
+         .instance_count = instanceCount,
+      },
       .info = {
          .vertex.base = firstVertex,
          .vertex.raw_offset = firstVertex,
@@ -1821,6 +2044,13 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    };
 
    struct panvk_draw_data draw = {
+      .sw = {
+         .base_instance = firstInstance,
+         .first_vertex = vertexOffset,
+         .first_index = firstIndex,
+         .vertex_count = indexCount,
+         .instance_count = instanceCount,
+      },
       .info = {
          .index = panvk_draw_info_index(cmdbuf, 0),
          .indirect.buffer_dev_addr = indirect_index_alloc.gpu,
