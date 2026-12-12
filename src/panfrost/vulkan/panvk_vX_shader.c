@@ -1417,6 +1417,63 @@ lower_sw_vs_output_ids(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return false;
 }
 
+#if PAN_ARCH < 9
+
+static bool
+lower_sw_vs_input_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *offset = intr->src[0].ssa;
+
+   const unsigned component = nir_intrinsic_component(intr);
+   const nir_io_semantics io = nir_intrinsic_io_semantics(intr);
+
+   /* Disregard the signedness of an integer, since loading 32-bits into a
+    * 32-bit register should be bit exact so should not incur any clamping.
+    * If we are reading as a u32, then it must be paired with an integer (u32
+    * or s32) source, so use .auto32 to disregard.
+    */
+   nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
+   if (dest_type == nir_type_uint32 || dest_type == nir_type_int32)
+      dest_type = 32;
+
+   /* The driver pre-populates the base with a descriptor handle */
+   nir_def *handle = nir_iadd_imm(b, offset, nir_intrinsic_base(intr));
+
+   nir_def *table = load_sysval(b, graphics, 64, attribute_rate_table_addr);
+   nir_def *mask = nir_load_global_constant(b, 1, 32,
+      nir_iadd_imm(b, table, offsetof(struct panvk_sw_vs_attrib_rates, per_instance)));
+   nir_def *divisor = nir_load_global_constant(b, 1, 32,
+      nir_iadd(b, nir_iadd_imm(b, table, offsetof(struct panvk_sw_vs_attrib_rates, divisor)),
+               nir_u2u64(b, nir_imul_imm(b, handle, 4))));
+
+   nir_def *per_instance = nir_i2b(b, nir_iand_imm(b, nir_ushr(b, mask, handle), 1));
+   nir_def *instance_elem =
+      nir_bcsel(b, nir_ieq_imm(b, divisor, 0), nir_imm_int(b, 0),
+                nir_udiv(b, nir_load_instance_id(b), divisor));
+   nir_def *elem = nir_bcsel(b, per_instance, instance_elem, nir_load_vertex_id(b));
+
+   /* The hardware doesn't have a component field so we have to load it all
+    * and drop unused components.
+    */
+   const unsigned num_components = intr->num_components + component;
+
+   nir_def *res = nir_load_attr_pan(b, num_components, intr->def.bit_size,
+                                    elem, nir_imm_int(b, 0), handle,
+                                    .dest_type = dest_type,
+                                    .io_semantics = io);
+
+   res = nir_shift_channels(b, res, -(int)component, intr->num_components);
+
+   nir_def_replace(&intr->def, res);
+   return true;
+}
+
+#endif
+
 static void
 panvk_nir_lower_vs_to_cs(nir_shader *nir, uint64_t *inputs_read_out,
                          uint64_t *outputs_written_out)
@@ -1429,7 +1486,11 @@ panvk_nir_lower_vs_to_cs(nir_shader *nir, uint64_t *inputs_read_out,
    *outputs_written_out = nir->info.outputs_written;
    /* Restore vertex_id and vertex_offset for SW VS */
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, restore_vertex_id_for_sw_vs, nir_metadata_control_flow, NULL);
-   /* TODO: Implement SW load_input -> load_attr_pan pass here later */
+
+#if PAN_ARCH < 9
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sw_vs_input_intr, nir_metadata_control_flow, NULL);
+#endif
+
    NIR_PASS(_, nir, nir_opt_cse);
    NIR_PASS(_, nir, poly_nir_lower_sw_vs);
    NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);

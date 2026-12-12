@@ -80,6 +80,13 @@ enum panvk_desc_table_id {
    PANVK_DESC_TABLE_FS_DYN_SSBOS = MAX_SETS + 1,
    PANVK_DESC_TABLE_GFX_COUNT = PANVK_DESC_TABLE_FS_DYN_SSBOS + 1,
 };
+
+struct panvk_sw_vs_attrib_rates {
+   /* Bit i set: attribute i is per instance. */
+   uint32_t per_instance;
+   /* Per-instance attributes only. 0: every instance reads element 0. */
+   uint32_t divisor[MAX_VS_ATTRIBS];
+};
 #endif
 
 #define PANVK_COLOR_ATTACHMENT(x) (x)
