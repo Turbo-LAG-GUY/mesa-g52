@@ -982,6 +982,13 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
                      vs_desc_state->dyn_ssbos);
    }
 
+   if (gs && (gfx_state_dirty(cmdbuf, DESC_STATE) ||
+              gfx_state_dirty(cmdbuf, GS))) {
+      set_gfx_sysval(cmdbuf, dirty_sysvals,
+                     desc.sets[PANVK_DESC_TABLE_GS_DYN_SSBOS],
+                     cmdbuf->state.gfx.gs.desc.dyn_ssbos);
+   }
+
    if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, FS)) {
       set_gfx_sysval(cmdbuf, dirty_sysvals,
                      desc.sets[PANVK_DESC_TABLE_FS_DYN_SSBOS],

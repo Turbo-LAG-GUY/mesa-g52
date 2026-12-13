@@ -264,6 +264,8 @@ shader_ssbo_table(nir_builder *b, unsigned set, unsigned binding,
       return PANVK_DESC_TABLE_CS_DYN_SSBOS;
    case MESA_SHADER_VERTEX:
       return PANVK_DESC_TABLE_VS_DYN_SSBOS;
+   case MESA_SHADER_GEOMETRY:
+      return PANVK_DESC_TABLE_GS_DYN_SSBOS;
    case MESA_SHADER_FRAGMENT:
       return PANVK_DESC_TABLE_FS_DYN_SSBOS;
    default:
