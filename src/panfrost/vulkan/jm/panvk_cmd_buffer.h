@@ -37,6 +37,8 @@ struct panvk_batch {
    struct util_dynarray event_ops;
    struct pan_jc vtc_jc;
    struct pan_jc frag_jc;
+   /* Also needed by later draws that reuse the VS or GS descriptor tables. */
+   unsigned vertex_desc_copy_dep;
    struct {
       struct pan_ptr desc;
       uint32_t desc_stride;
