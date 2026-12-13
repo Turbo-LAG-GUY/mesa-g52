@@ -69,6 +69,7 @@ struct panvk_draw_data {
    uint64_t viewport;
    struct {
       struct pan_ptr vertex_copy_desc;
+      struct pan_ptr geom_copy_desc;
       struct pan_ptr frag_copy_desc;
       union {
          struct {
@@ -82,6 +83,12 @@ struct panvk_draw_data {
       uint64_t attribs;
       uint64_t attrib_bufs;
    } indirect_info;
+   struct {
+      bool active;
+      struct pan_ptr vertex_params;
+      struct pan_ptr geometry_params;
+      uint64_t output_buffer;
+   } gs;
 
    /* Direct draws only; vertex_count is 0 for indirect draws. */
    struct {
@@ -1271,6 +1278,34 @@ panvk_draw_prepare_fs_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
 }
 
 static VkResult
+panvk_draw_prepare_geom_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
+                                      struct panvk_draw_data *draw)
+{
+   const struct panvk_shader_desc_info *gs_desc_info =
+      cmdbuf->state.gfx.gs.shader ?
+         &cmdbuf->state.gfx.gs.shader->desc_info : NULL;
+   if (!gs_desc_info)
+      return VK_SUCCESS;
+
+   struct panvk_shader_desc_state *gs_desc_state =
+      &cmdbuf->state.gfx.gs.desc;
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   struct pan_ptr ptr;
+
+   VkResult result = panvk_per_arch(meta_get_copy_desc_job)(
+      cmdbuf, gs_desc_info, &cmdbuf->state.gfx.desc_state,
+      gs_desc_state, 0, &ptr);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (ptr.cpu)
+      util_dynarray_append(&batch->jobs, ptr.cpu);
+
+   draw->jobs.geom_copy_desc = ptr;
+   return VK_SUCCESS;
+}
+
+static VkResult
 panvk_cmd_prepare_draw_link_shaders(struct panvk_cmd_buffer *cmd)
 {
    struct panvk_cmd_graphics_state *gfx = &cmd->state.gfx;
@@ -1292,6 +1327,93 @@ panvk_cmd_prepare_draw_link_shaders(struct panvk_cmd_buffer *cmd)
       vk_command_buffer_set_error(&cmd->vk, result);
       return result;
    }
+
+   return VK_SUCCESS;
+}
+
+static unsigned padded_vertex_count(struct panvk_cmd_buffer *cmdbuf,
+                                    uint32_t vertex_count,
+                                    uint32_t instance_count);
+
+static VkResult
+panvk_draw_prepare_gs_params(struct panvk_cmd_buffer *cmdbuf,
+                             struct panvk_draw_data *draw)
+{
+   const struct panvk_shader *gs_shader = cmdbuf->state.gfx.gs.shader;
+   if (!gs_shader)
+      return VK_SUCCESS;
+
+   const struct panvk_shader *vs_shader = cmdbuf->state.gfx.vs.shader;
+   const struct panvk_shader_variant *sw =
+      panvk_shader_sw_variant(vs_shader);
+   if (!sw)
+      return VK_SUCCESS;
+
+   if (is_indirect_draw(draw))
+      return VK_SUCCESS;
+
+   if (poly_gs_indexed(gs_shader->gs_info.shape))
+      return VK_SUCCESS;
+
+   if (vs_shader->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG])
+      return VK_SUCCESS;
+
+   uint32_t vertex_count = draw->sw.vertex_count;
+   uint32_t instance_count = draw->sw.instance_count;
+   enum mesa_prim in_prim = panvk_get_client_prim(cmdbuf);
+   if (!u_decomposed_prims_for_vertices(in_prim, vertex_count) ||
+       !instance_count)
+      return VK_SUCCESS;
+
+   const uint32_t wg_size[3] = {64, 1, 1};
+   struct pan_ptr gp = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(struct poly_geometry_params), 8);
+   if (!gp.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   struct poly_geometry_params *params = gp.cpu;
+   poly_geometry_params_init(params, in_prim, wg_size);
+   poly_geometry_params_set_draw(params, in_prim, gs_shader->gs_info.shape,
+                                 gs_shader->gs_info.max_indices, vertex_count,
+                                 instance_count);
+
+   struct pan_ptr vp = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(struct poly_vertex_params), 8);
+   if (!vp.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   struct poly_vertex_params *vparams = vp.cpu;
+   poly_vertex_params_init(vparams, sw->info.outputs_written, wg_size);
+   poly_vertex_params_set_draw(vparams, vertex_count, instance_count);
+
+   unsigned output_size =
+      poly_tcs_in_size(vertex_count * instance_count, sw->info.outputs_written);
+   uint64_t output_buffer = 0;
+   if (output_size) {
+      struct pan_ptr output =
+         panvk_cmd_alloc_dev_mem(cmdbuf, varying, output_size, 64);
+      if (!output.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      output_buffer = output.gpu;
+   }
+
+   vparams->output_buffer = output_buffer;
+
+   draw->gs.vertex_params = vp;
+   draw->gs.geometry_params = gp;
+   draw->gs.output_buffer = output_buffer;
+   draw->gs.active = true;
+   cmdbuf->state.gfx.sysvals.poly_vertex_params_addr = vp.gpu;
+   cmdbuf->state.gfx.sysvals.poly_geometry_params_addr = gp.gpu;
+
+   draw->info.vertex.raw_offset = 0;
+   draw->info.vertex.count = params->draw.index_count;
+   draw->info.instance.base = 0;
+   draw->info.instance.count = params->draw.instance_count;
+   draw->vertex_range = params->draw.index_count;
+   draw->padded_vertex_count =
+      padded_vertex_count(cmdbuf, params->draw.index_count,
+                          params->draw.instance_count);
 
    return VK_SUCCESS;
 }
@@ -1325,16 +1447,20 @@ panvk_draw_prepare_sw_vs_job(struct panvk_cmd_buffer *cmdbuf,
    if (result != VK_SUCCESS)
       return result;
 
-   struct pan_ptr params = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(struct poly_vertex_params), 8);
+   struct pan_ptr params =
+      draw->gs.active ? draw->gs.vertex_params
+                      : panvk_cmd_alloc_dev_mem(
+                           cmdbuf, desc, sizeof(struct poly_vertex_params), 8);
    if (!params.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    struct poly_vertex_params *vp = params.cpu;
-   poly_vertex_params_init(vp, sw->info.outputs_written,
-                           (uint32_t[]){1, 1, 1});
-   poly_vertex_params_set_draw(vp, draw->sw.vertex_count,
-                               draw->sw.instance_count);
+   if (!draw->gs.active) {
+      poly_vertex_params_init(vp, sw->info.outputs_written,
+                              (uint32_t[]){1, 1, 1});
+      poly_vertex_params_set_draw(vp, draw->sw.vertex_count,
+                                  draw->sw.instance_count);
+   }
 
    if (draw->info.index.index_size) {
       uint32_t index_size = draw->info.index.index_size;
@@ -1423,10 +1549,11 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
    /* There are only 16 bits in the descriptor for the job ID. Each job has a
     * pilot shader dealing with descriptor copies, and we need one
-    * <vertex,tiler> pair per draw, plus one optional SW VS job.
+    * <vertex,tiler> pair per draw, plus GS copy and SW VS jobs.
     */
+   unsigned gs_jobs = cmdbuf->state.gfx.gs.shader ? 2 : 0;
    if (batch->vtc_jc.job_index +
-          (1 + 4 * cmdbuf->state.gfx.render.layer_count) >=
+          (1 + gs_jobs + 4 * cmdbuf->state.gfx.render.layer_count) >=
        UINT16_MAX) {
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
@@ -1532,6 +1659,10 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
       result = panvk_per_arch(cmd_prepare_dyn_ssbos)(
          cmdbuf, desc_state, gs_desc_info, gs_desc_state);
+      if (result != VK_SUCCESS)
+         return result;
+
+      result = panvk_draw_prepare_geom_copy_desc_job(cmdbuf, draw);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -1695,6 +1826,14 @@ draw_layer_count(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_vari
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
+   draw->gs.active = false;
+   if (cmdbuf->state.gfx.gs.shader) {
+      if (panvk_draw_prepare_gs_params(cmdbuf, draw) != VK_SUCCESS)
+         return;
+      if (!draw->gs.active)
+         return;
+   }
+
    const struct panvk_shader_variant *vs =
       panvk_shader_last_vertex_variant(cmdbuf->state.gfx.vs.shader,
                                        cmdbuf->state.gfx.gs.shader);
@@ -1725,6 +1864,28 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
                           0, 0, &draw->jobs.vertex_copy_desc, false)
          : 0;
 
+   if (draw->jobs.geom_copy_desc.gpu) {
+      copy_desc_job_id =
+         pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, false, false,
+                        0, copy_desc_job_id,
+                        &draw->jobs.geom_copy_desc, false);
+   }
+
+   unsigned sw_job_id = copy_desc_job_id;
+   if (draw->gs.active) {
+      struct pan_ptr sw_job;
+      result = panvk_draw_prepare_sw_vs_job(
+         cmdbuf, draw, draw->gs.output_buffer, &sw_job);
+      if (result != VK_SUCCESS)
+         return;
+
+      if (sw_job.gpu) {
+         sw_job_id =
+            pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, false, false,
+                           0, copy_desc_job_id, &sw_job, false);
+      }
+   }
+
    if (draw->jobs.frag_copy_desc.gpu) {
       /* We don't need to add frag_copy_desc as a dependency because the
        * tiler job doesn't execute the fragment shader, the fragment job
@@ -1747,11 +1908,11 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
       if (vs->info.vs.idvs) {
          pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_INDEXED_VERTEX, false,
-                        false, 0, copy_desc_job_id, &draw->jobs.idvs, false);
+                        false, 0, sw_job_id, &draw->jobs.idvs, false);
       } else {
          unsigned vjob_id =
             pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_VERTEX, false, false,
-                           0, copy_desc_job_id, &draw->jobs.vertex, false);
+                           0, sw_job_id, &draw->jobs.vertex, false);
 
          if (draw->jobs.tiler.gpu != 0) {
             pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_TILER, false, false,
@@ -1767,6 +1928,9 @@ static void
 panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
                         struct panvk_draw_data *draw)
 {
+   if (cmdbuf->state.gfx.gs.shader)
+      return;
+
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct panvk_shader_variant *vs =
       panvk_shader_last_vertex_variant(cmdbuf->state.gfx.vs.shader,
