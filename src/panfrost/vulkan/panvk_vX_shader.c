@@ -2581,7 +2581,11 @@ emit_varying_attrs(struct panvk_pool *desc_pool,
             gl_varying_slot loc = slot->location;
 
             enum pipe_format pfmt = PIPE_FORMAT_NONE;
-            bool is_hw = loc < VARYING_SLOT_VAR0;
+            /* A GS may export PrimitiveID even when the FS ignores it.
+             * Discard unlinked writes through the constant descriptor.
+             */
+            bool is_hw = loc < VARYING_SLOT_VAR0 &&
+                         loc != VARYING_SLOT_PRIMITIVE_ID;
             bool is_present = is_hw || bit_sizes[loc] != 0;
 
             if (is_present && !is_hw) {

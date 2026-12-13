@@ -1001,8 +1001,9 @@ panvk_emit_tiler_primitive(struct panvk_cmd_buffer *cmdbuf,
       vs->info.vs.writes_point_size &&
       panvk_get_raster_prim(cmdbuf) == MESA_PRIM_POINTS;
    bool secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
-   assert(!(vs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID));
    bool fs_reads_primitive_id = fs ? fs->info.fs.reads_primitive_id : false;
+   assert(!fs_reads_primitive_id ||
+          !(vs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID));
 
    pan_pack(prim, PRIMITIVE, cfg) {
       cfg.draw_mode = translate_prim(draw->info.prim);
