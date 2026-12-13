@@ -968,6 +968,8 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
 
    const struct panvk_shader_variant *vs =
       panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *gs =
+      panvk_shader_gs_main_variant(cmdbuf->state.gfx.gs.shader);
 
 #if PAN_ARCH < 9
    struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
@@ -988,6 +990,8 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
 
    uint32_t used_set_mask = 0;
    used_set_mask |= cmdbuf->state.gfx.vs.shader->desc_info.used_set_mask;
+   if (gs)
+      used_set_mask |= cmdbuf->state.gfx.gs.shader->desc_info.used_set_mask;
    if (fs)
       used_set_mask |= cmdbuf->state.gfx.fs.shader->desc_info.used_set_mask;
 
@@ -1005,6 +1009,12 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
    BITSET_AND(dirty_shader_sysvals, dirty_sysvals, vs->fau.used_sysvals);
    if (!BITSET_IS_EMPTY(dirty_shader_sysvals))
       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+
+   if (gs) {
+      BITSET_AND(dirty_shader_sysvals, dirty_sysvals, gs->fau.used_sysvals);
+      if (!BITSET_IS_EMPTY(dirty_shader_sysvals))
+         gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
+   }
 
    if (fs) {
       BITSET_AND(dirty_shader_sysvals, dirty_sysvals, fs->fau.used_sysvals);

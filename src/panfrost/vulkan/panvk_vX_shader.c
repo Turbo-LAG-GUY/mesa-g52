@@ -2728,6 +2728,13 @@ panvk_cmd_bind_shader(struct panvk_cmd_buffer *cmd, const mesa_shader_stage stag
          gfx_state_set_dirty(cmd, FS_PUSH_UNIFORMS);
       }
       break;
+   case MESA_SHADER_GEOMETRY:
+      if (cmd->state.gfx.gs.shader != shader) {
+         cmd->state.gfx.gs.shader = shader;
+         gfx_state_set_dirty(cmd, GS);
+         gfx_state_set_dirty(cmd, GS_PUSH_UNIFORMS);
+      }
+      break;
    default:
       assert(!"Unsupported stage");
       break;
@@ -2743,8 +2750,9 @@ panvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
       container_of(vk_cmd, struct panvk_cmd_buffer, vk);
 
    for (uint32_t i = 0; i < stage_count; i++) {
-      struct panvk_shader *shader =
-         container_of(shaders[i], struct panvk_shader, vk);
+      struct panvk_shader *shader = NULL;
+      if (shaders[i])
+         shader = container_of(shaders[i], struct panvk_shader, vk);
 
       panvk_cmd_bind_shader(cmd, stages[i], shader);
    }

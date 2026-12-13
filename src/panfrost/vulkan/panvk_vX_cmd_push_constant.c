@@ -105,6 +105,9 @@ panvk_per_arch(CmdPushConstants2KHR)(
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_VERTEX_BIT)
       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
 
+   if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_GEOMETRY_BIT)
+      gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
+
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT)
       gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
 

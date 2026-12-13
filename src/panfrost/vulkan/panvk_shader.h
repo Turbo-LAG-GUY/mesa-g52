@@ -548,6 +548,25 @@ panvk_shader_sw_variant(const struct panvk_shader *shader)
    return panvk_priv_mem_check_alloc(variant->code_mem) ? variant : NULL;
 }
 
+static const struct panvk_shader_variant *
+panvk_shader_gs_main_variant(const struct panvk_shader *shader)
+{
+   if (!shader || shader->vk.stage != MESA_SHADER_GEOMETRY)
+      return NULL;
+
+   return &shader->variants[PANVK_GS_VARIANT_MAIN];
+}
+
+static const struct panvk_shader_variant *
+panvk_shader_last_vertex_variant(const struct panvk_shader *vs,
+                                 const struct panvk_shader *gs)
+{
+   if (gs)
+      return &gs->variants[PANVK_GS_VARIANT_RAST];
+
+   return panvk_shader_hw_variant(vs);
+}
+
 static inline uint64_t
 panvk_shader_variant_get_dev_addr(const struct panvk_shader_variant *shader)
 {

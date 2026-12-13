@@ -236,6 +236,7 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
                 dyn_gfx_state_dirty(cmdbuf, MS_SAMPLE_MASK) ||
                 dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE) ||
                 dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_ONE_ENABLE) ||
+                gfx_state_dirty(cmdbuf, GS) ||
                 gfx_state_dirty(cmdbuf, FS) || gfx_state_dirty(cmdbuf, OQ) ||
                 gfx_state_dirty(cmdbuf, RENDER_STATE);
 
@@ -248,7 +249,6 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
       &cmdbuf->vk.dynamic_graphics_state;
    const struct vk_rasterization_state *rs = &dyns->rs;
    const struct vk_depth_stencil_state *ds = &dyns->ds;
-   const struct vk_input_assembly_state *ia = &dyns->ia;
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmdbuf));
    const struct pan_shader_info *fs_info = fs ? &fs->info : NULL;
@@ -259,8 +259,9 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
    bool writes_s = writes_stencil(cmdbuf);
 
    bool msaa = dyns->ms.rasterization_samples > 1;
-   if ((ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
-        ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) &&
+   enum mesa_prim raster_prim = panvk_get_raster_prim(cmdbuf);
+   if ((raster_prim == MESA_PRIM_LINES ||
+        raster_prim == MESA_PRIM_LINE_STRIP) &&
        rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM) {
       /* we need to disable MSAA when rendering bresenham lines.
        *
@@ -423,7 +424,8 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+      panvk_shader_last_vertex_variant(cmdbuf->state.gfx.vs.shader,
+                                       cmdbuf->state.gfx.gs.shader);
    const struct panvk_shader_link *link = &cmdbuf->state.gfx.link;
    struct pan_ptr bufs = panvk_cmd_alloc_desc_array(
       cmdbuf, PANVK_VARY_BUF_MAX + 1, ATTRIBUTE_BUFFER);
@@ -431,11 +433,10 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    struct mali_attribute_buffer_packed *buf_descs = bufs.cpu;
-   const struct vk_input_assembly_state *ia =
-      &cmdbuf->vk.dynamic_graphics_state.ia;
+   enum mesa_prim raster_prim = panvk_get_raster_prim(cmdbuf);
    bool writes_point_size =
       vs->info.vs.writes_point_size &&
-      ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+      raster_prim == MESA_PRIM_POINTS;
    uint64_t psiz_buf = 0;
 
    for (unsigned i = 0; i < PANVK_VARY_BUF_MAX; i++) {
@@ -475,8 +476,8 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
 
    if (writes_point_size)
       draw->psiz = psiz_buf;
-   else if (ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
-            ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP)
+   else if (raster_prim == MESA_PRIM_LINES ||
+            raster_prim == MESA_PRIM_LINE_STRIP)
       draw->line_width = cmdbuf->vk.dynamic_graphics_state.rs.line.width;
    else
       draw->line_width = 1.0f;
@@ -893,9 +894,11 @@ panvk_emit_vertex_dcd(struct panvk_cmd_buffer *cmdbuf,
                       struct mali_draw_packed *dcd)
 {
    const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
-   const struct panvk_shader_desc_state *vs_desc_state =
-      &cmdbuf->state.gfx.vs.desc;
+      panvk_shader_last_vertex_variant(cmdbuf->state.gfx.vs.shader,
+                                       cmdbuf->state.gfx.gs.shader);
+   const struct panvk_shader_desc_state *desc_state =
+      cmdbuf->state.gfx.gs.shader ? &cmdbuf->state.gfx.gs.desc
+                                  : &cmdbuf->state.gfx.vs.desc;
 
    pan_pack(dcd, DRAW, cfg) {
       cfg.state = panvk_priv_mem_dev_addr(vs->rsd);
@@ -912,10 +915,10 @@ panvk_emit_vertex_dcd(struct panvk_cmd_buffer *cmdbuf,
             draw->info.instance.count > 1 ? draw->padded_vertex_count : 1;
       }
 
-      cfg.uniform_buffers = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
+      cfg.uniform_buffers = desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
       cfg.push_uniforms = cmdbuf->state.gfx.vs.push_uniforms;
-      cfg.textures = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
-      cfg.samplers = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
+      cfg.textures = desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
+      cfg.samplers = desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
    }
 }
 
@@ -980,16 +983,16 @@ panvk_emit_tiler_primitive(struct panvk_cmd_buffer *cmdbuf,
                            struct mali_primitive_packed *prim)
 {
    const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+      panvk_shader_last_vertex_variant(cmdbuf->state.gfx.vs.shader,
+                                       cmdbuf->state.gfx.gs.shader);
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmdbuf));
    const struct vk_dynamic_graphics_state *dyns =
       &cmdbuf->vk.dynamic_graphics_state;
-   const struct vk_input_assembly_state *ia = &dyns->ia;
    const struct vk_rasterization_state *rs = &dyns->rs;
    bool writes_point_size =
       vs->info.vs.writes_point_size &&
-      ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+      panvk_get_raster_prim(cmdbuf) == MESA_PRIM_POINTS;
    bool secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
    assert(!(vs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID));
    bool fs_reads_primitive_id = fs ? fs->info.fs.reads_primitive_id : false;
@@ -1040,7 +1043,8 @@ panvk_emit_tiler_primitive_size(struct panvk_cmd_buffer *cmdbuf,
                                 struct mali_primitive_size_packed *primsz)
 {
    const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+      panvk_shader_last_vertex_variant(cmdbuf->state.gfx.vs.shader,
+                                       cmdbuf->state.gfx.gs.shader);
    const bool writes_point_size =
       vs->info.vs.writes_point_size && draw->info.prim == MESA_PRIM_POINTS;
 
@@ -1271,11 +1275,14 @@ panvk_cmd_prepare_draw_link_shaders(struct panvk_cmd_buffer *cmd)
 {
    struct panvk_cmd_graphics_state *gfx = &cmd->state.gfx;
 
-   if (!gfx_state_dirty(cmd, VS) && !gfx_state_dirty(cmd, FS))
+   if (!gfx_state_dirty(cmd, VS) &&
+       !gfx_state_dirty(cmd, GS) &&
+       !gfx_state_dirty(cmd, FS))
       return VK_SUCCESS;
 
    const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmd->state.gfx.vs.shader);
+      panvk_shader_last_vertex_variant(cmd->state.gfx.vs.shader,
+                                       cmd->state.gfx.gs.shader);
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmd));
 
@@ -1403,7 +1410,8 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
    struct panvk_batch *batch = cmdbuf->cur_batch;
    const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+      panvk_shader_last_vertex_variant(cmdbuf->state.gfx.vs.shader,
+                                       cmdbuf->state.gfx.gs.shader);
    struct panvk_shader_desc_state *vs_desc_state = &cmdbuf->state.gfx.vs.desc;
    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
    struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
@@ -1424,7 +1432,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
    }
 
-   if (fs_user_dirty(cmdbuf)) {
+   if (fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, GS)) {
       result = panvk_cmd_prepare_draw_link_shaders(cmdbuf);
       if (result != VK_SUCCESS)
          return result;
@@ -1481,11 +1489,17 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       &cmdbuf->state.gfx.vs.shader->desc_info;
    const struct panvk_shader_desc_info *fs_desc_info =
       fs ? &cmdbuf->state.gfx.fs.shader->desc_info : NULL;
+   const struct panvk_shader_desc_info *gs_desc_info =
+      cmdbuf->state.gfx.gs.shader ?
+         &cmdbuf->state.gfx.gs.shader->desc_info : NULL;
 
    uint32_t used_set_mask =
-      vs_desc_info->used_set_mask | (fs ? fs_desc_info->used_set_mask : 0);
+      vs_desc_info->used_set_mask |
+      (gs_desc_info ? gs_desc_info->used_set_mask : 0) |
+      (fs ? fs_desc_info->used_set_mask : 0);
 
-   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS) ||
+   if (gfx_state_dirty(cmdbuf, DESC_STATE) ||
+       gfx_state_dirty(cmdbuf, VS) || gfx_state_dirty(cmdbuf, GS) ||
        gfx_state_dirty(cmdbuf, FS)) {
       result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
                                                       used_set_mask);
@@ -1501,6 +1515,23 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
       result = panvk_per_arch(cmd_prepare_dyn_ssbos)(
          cmdbuf, desc_state, vs_desc_info, vs_desc_state);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   if (gs_desc_info &&
+       (gfx_state_dirty(cmdbuf, DESC_STATE) ||
+        gfx_state_dirty(cmdbuf, GS))) {
+      struct panvk_shader_desc_state *gs_desc_state =
+         &cmdbuf->state.gfx.gs.desc;
+
+      result = panvk_per_arch(cmd_prepare_shader_desc_tables)(
+         cmdbuf, desc_state, gs_desc_info, true, gs_desc_state);
+      if (result != VK_SUCCESS)
+         return result;
+
+      result = panvk_per_arch(cmd_prepare_dyn_ssbos)(
+         cmdbuf, desc_state, gs_desc_info, gs_desc_state);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -1572,7 +1603,8 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
                    struct panvk_draw_data *draw, uint32_t layer)
 {
    const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+      panvk_shader_last_vertex_variant(cmdbuf->state.gfx.vs.shader,
+                                       cmdbuf->state.gfx.gs.shader);
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmdbuf));
    VkResult result;
@@ -1593,6 +1625,17 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
    if (result != VK_SUCCESS)
       return result;
    cmdbuf->state.gfx.vs.push_uniforms = vs_push_uniforms.gpu;
+
+   const struct panvk_shader_variant *gs =
+      panvk_shader_gs_main_variant(cmdbuf->state.gfx.gs.shader);
+   if (gs) {
+      struct pan_ptr gs_push_uniforms;
+      result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
+         cmdbuf, gs, &gs_push_uniforms, 1);
+      if (result != VK_SUCCESS)
+         return result;
+      cmdbuf->state.gfx.gs.push_uniforms = gs_push_uniforms.gpu;
+   }
 
    if (fs) {
       struct pan_ptr fs_push_uniforms;
@@ -1652,7 +1695,9 @@ draw_layer_count(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_vari
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
-   const struct panvk_shader_variant *vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *vs =
+      panvk_shader_last_vertex_variant(cmdbuf->state.gfx.vs.shader,
+                                       cmdbuf->state.gfx.gs.shader);
    VkResult result;
 
    /* If there's no vertex shader, we can skip the draw. */
@@ -1723,7 +1768,9 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
                         struct panvk_draw_data *draw)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-   const struct panvk_shader_variant *vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *vs =
+      panvk_shader_last_vertex_variant(cmdbuf->state.gfx.vs.shader,
+                                       cmdbuf->state.gfx.gs.shader);
    VkResult result;
 
    /* If there's no vertex shader, we can skip the draw. */
@@ -1959,7 +2006,8 @@ padded_vertex_count(struct panvk_cmd_buffer *cmdbuf, uint32_t vertex_count,
       return vertex_count;
 
    const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+      panvk_shader_last_vertex_variant(cmdbuf->state.gfx.vs.shader,
+                                       cmdbuf->state.gfx.gs.shader);
    bool idvs = vs->info.vs.idvs;
 
    /* Index-Driven Vertex Shading requires different instances to
@@ -2004,7 +2052,7 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
          .vertex.count = vertexCount,
          .instance.base = firstInstance,
          .instance.count = instanceCount,
-         .prim = panvk_get_client_prim(cmdbuf),
+         .prim = panvk_get_raster_prim(cmdbuf),
       },
       .vertex_range = vertexCount,
       .padded_vertex_count =
@@ -2056,7 +2104,7 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
          .indirect.buffer_dev_addr = indirect_index_alloc.gpu,
          .indirect.draw_count = 1,
          .indirect.stride = 0,
-         .prim = panvk_get_client_prim(cmdbuf),
+         .prim = panvk_get_raster_prim(cmdbuf),
       },
    };
 
@@ -2082,7 +2130,7 @@ panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
          .indirect.buffer_dev_addr = panvk_buffer_gpu_ptr(buffer, offset),
          .indirect.draw_count = drawCount,
          .indirect.stride = stride,
-         .prim = panvk_get_client_prim(cmdbuf),
+         .prim = panvk_get_raster_prim(cmdbuf),
       },
    };
 
@@ -2115,7 +2163,7 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
          .indirect.buffer_dev_addr = panvk_buffer_gpu_ptr(buffer, offset),
          .indirect.draw_count = drawCount,
          .indirect.stride = stride,
-         .prim = panvk_get_client_prim(cmdbuf),
+         .prim = panvk_get_raster_prim(cmdbuf),
       },
    };
 

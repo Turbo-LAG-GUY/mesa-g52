@@ -173,6 +173,14 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
    save_ctx->fs.desc = cmdbuf->state.gfx.fs.desc;
    save_ctx->vs.shader = cmdbuf->state.gfx.vs.shader;
    save_ctx->vs.desc = cmdbuf->state.gfx.vs.desc;
+   save_ctx->gs.shader = cmdbuf->state.gfx.gs.shader;
+   save_ctx->gs.desc = cmdbuf->state.gfx.gs.desc;
+   save_ctx->gs.push_uniforms = cmdbuf->state.gfx.gs.push_uniforms;
+   cmdbuf->state.gfx.gs.shader = NULL;
+   cmdbuf->state.gfx.gs.desc = (struct panvk_shader_desc_state){0};
+   cmdbuf->state.gfx.gs.push_uniforms = 0;
+   gfx_state_set_dirty(cmdbuf, GS);
+   gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
    save_ctx->vb0 = cmdbuf->state.gfx.vb.bufs[0];
 
    save_ctx->dyn_state.all = cmdbuf->vk.dynamic_graphics_state;
@@ -233,10 +241,14 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
 
    cmdbuf->state.push_constants = save_ctx->push_constants;
    gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+   gfx_state_set_dirty(cmdbuf, GS_PUSH_UNIFORMS);
    gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
 
    cmdbuf->state.gfx.fs.shader = save_ctx->fs.shader;
    cmdbuf->state.gfx.fs.desc = save_ctx->fs.desc;
+   cmdbuf->state.gfx.gs.shader = save_ctx->gs.shader;
+   cmdbuf->state.gfx.gs.desc = save_ctx->gs.desc;
+   cmdbuf->state.gfx.gs.push_uniforms = save_ctx->gs.push_uniforms;
    cmdbuf->state.gfx.vs.shader = save_ctx->vs.shader;
    cmdbuf->state.gfx.vs.desc = save_ctx->vs.desc;
    cmdbuf->state.gfx.vb.bufs[0] = save_ctx->vb0;
@@ -249,6 +261,7 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.fs.rsd = 0;
 #else
    cmdbuf->state.gfx.fs.desc.res_table = 0;
+   cmdbuf->state.gfx.gs.desc.res_table = 0;
    cmdbuf->state.gfx.vs.desc.res_table = 0;
 #endif
 
@@ -260,6 +273,7 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
           cmdbuf->vk.dynamic_graphics_state.set,
           sizeof(cmdbuf->vk.dynamic_graphics_state.set));
    gfx_state_set_dirty(cmdbuf, VS);
+   gfx_state_set_dirty(cmdbuf, GS);
    gfx_state_set_dirty(cmdbuf, FS);
    gfx_state_set_dirty(cmdbuf, VB);
    gfx_state_set_dirty(cmdbuf, OQ);

@@ -137,12 +137,14 @@ struct panvk_rendering_state {
 enum panvk_cmd_graphics_dirty_state {
    PANVK_CMD_GRAPHICS_DIRTY_BASE_INSTANCE,
    PANVK_CMD_GRAPHICS_DIRTY_VS,
+   PANVK_CMD_GRAPHICS_DIRTY_GS,
    PANVK_CMD_GRAPHICS_DIRTY_FS,
    PANVK_CMD_GRAPHICS_DIRTY_VB,
    PANVK_CMD_GRAPHICS_DIRTY_OQ,
    PANVK_CMD_GRAPHICS_DIRTY_DESC_STATE,
    PANVK_CMD_GRAPHICS_DIRTY_RENDER_STATE,
    PANVK_CMD_GRAPHICS_DIRTY_VS_PUSH_UNIFORMS,
+   PANVK_CMD_GRAPHICS_DIRTY_GS_PUSH_UNIFORMS,
    PANVK_CMD_GRAPHICS_DIRTY_FS_PUSH_UNIFORMS,
    PANVK_CMD_GRAPHICS_DIRTY_IDVS,
    PANVK_CMD_GRAPHICS_DIRTY_STATE_COUNT,
@@ -176,6 +178,12 @@ struct panvk_cmd_graphics_state {
       uint64_t rsd;
 #endif
    } fs;
+
+   struct {
+      const struct panvk_shader *shader;
+      struct panvk_shader_desc_state desc;
+      uint64_t push_uniforms;
+   } gs;
 
    struct {
       enum mesa_prim prim;
@@ -460,6 +468,11 @@ struct panvk_draw_info {
 
 #define panvk_get_client_prim(__cmdbuf) vk_topology_to_mesa(                   \
       (__cmdbuf)->vk.dynamic_graphics_state.ia.primitive_topology)
+
+#define panvk_get_raster_prim(__cmdbuf)                                        \
+   ((__cmdbuf)->state.gfx.gs.shader                                            \
+      ? (__cmdbuf)->state.gfx.gs.shader->gs_info.mode                          \
+      : panvk_get_client_prim(__cmdbuf))
 
 void
 panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
