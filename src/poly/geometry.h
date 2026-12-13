@@ -22,7 +22,7 @@
 enum poly_gs_shape {
    /* Indexed, where indices are encoded as:
     *
-    *    round_to_pot(max_indices) * round_to_pot(input_primitives) *
+    *    round_to_pot(vertices_out) * round_to_pot(input_primitives) *
     *                              * instance_count
     *
     * invoked for max_indices * input_primitives * instance_count indices.

@@ -1316,6 +1316,7 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
 
    *info = (struct poly_gs_info){
       .mode = gs->info.gs.output_primitive,
+      .vertex_id_stride = output_vertex_id_pot_stride(gs),
       .xfb = gs->xfb_info != NULL,
       .shape = -1,
       .multistream = gs->info.gs.active_stream_mask & ~1,

@@ -32,6 +32,9 @@ struct poly_gs_info {
    /* Per-input primitive stride of the output index buffer */
    unsigned max_indices;
 
+   /* Vertex ID stride per input primitive in the dynamic index buffer. */
+   unsigned vertex_id_stride;
+
    /* Whether the GS includes transform feedback at a compile-time level */
    bool xfb;
 
