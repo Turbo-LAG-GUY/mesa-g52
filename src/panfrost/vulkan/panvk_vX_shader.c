@@ -21,7 +21,6 @@
 #include "panvk_sampler.h"
 #include "panvk_shader.h"
 
-#include "poly/nir/poly_nir.h"
 #include "spirv/nir_spirv.h"
 #include "util/memstream.h"
 #include "util/mesa-blake3.h"
@@ -105,6 +104,12 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
       break;
    case nir_intrinsic_load_vertex_param_buffer_poly:
       val = load_sysval(b, graphics, bit_size, poly_vertex_params_addr);
+      break;
+   case nir_intrinsic_load_geometry_param_buffer_poly:
+      val = load_sysval(b, graphics, bit_size, poly_geometry_params_addr);
+      break;
+   case nir_intrinsic_load_provoking_last:
+      val = load_sysval(b, graphics, bit_size, provoking_last);
       break;
    case nir_intrinsic_load_layer_id:
       assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
@@ -1475,6 +1480,17 @@ lower_sw_vs_input_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 #endif
 
 static void
+panvk_nir_make_compute_shader(nir_shader *nir)
+{
+   nir->info.stage = MESA_SHADER_COMPUTE;
+   memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+   nir->xfb_info = NULL;
+   nir->info.workgroup_size[0] = 1;
+   nir->info.workgroup_size[1] = 1;
+   nir->info.workgroup_size[2] = 1;
+}
+
+static void
 panvk_nir_lower_vs_to_cs(nir_shader *nir, uint64_t *inputs_read_out,
                          uint64_t *outputs_written_out)
 {
@@ -1495,13 +1511,7 @@ panvk_nir_lower_vs_to_cs(nir_shader *nir, uint64_t *inputs_read_out,
    NIR_PASS(_, nir, poly_nir_lower_sw_vs);
    NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
    NIR_PASS(_, nir, poly_nir_lower_sysvals);
-   /* Now to mark the lowered shader as compute */
-   nir->info.stage = MESA_SHADER_COMPUTE;
-   memset(&nir->info.cs, 0, sizeof(nir->info.cs));
-   nir->xfb_info = NULL;
-   nir->info.workgroup_size[0] = 1;
-   nir->info.workgroup_size[1] = 1;
-   nir->info.workgroup_size[2] = 1;
+   panvk_nir_make_compute_shader(nir);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sw_vs_output_ids, nir_metadata_control_flow, NULL);
 }
 
@@ -1649,6 +1659,63 @@ panvk_compile_shader(struct panvk_device *dev,
       }
       break;
    }
+
+#if PAN_ARCH == 7
+   case MESA_SHADER_GEOMETRY: {
+      nir_shader *main = info->nir;
+      panvk_lower_nir(dev, main, info->set_layout_count, info->set_layouts,
+                      info->robustness, state, &shader->desc_info, false);
+      nir_assign_io_var_locations(main, nir_var_shader_in);
+      nir_assign_io_var_locations(main, nir_var_shader_out);
+      panvk_lower_nir_io(main, false);
+      NIR_PASS(_, main, nir_lower_io_to_scalar, nir_var_shader_in, NULL, NULL);
+
+      nir_shader *count = NULL, *rast = NULL, *pre_gs = NULL;
+      NIR_PASS(_, main, poly_nir_lower_gs, &count, &rast, &pre_gs,
+               &shader->gs_info);
+      /* Only transform feedback and pipeline statistics need these. */
+      ralloc_free(count);
+      ralloc_free(pre_gs);
+
+      NIR_PASS(_, main, poly_nir_lower_sysvals);
+      panvk_nir_make_compute_shader(main);
+      struct panvk_shader_variant *main_variant =
+         &shader->variants[PANVK_GS_VARIANT_MAIN];
+      main_variant->own_bin = true;
+      result = panvk_compile_nir(dev, main, info->flags, &inputs, state,
+                                 NULL, &shader->desc_info, main_variant);
+
+      if (result == VK_SUCCESS) {
+         NIR_PASS(_, rast, nir_lower_global_vars_to_local);
+         NIR_PASS(_, rast, nir_recompute_io_bases, nir_var_shader_out);
+         NIR_PASS(_, rast, poly_nir_lower_sysvals);
+         /* Poly introduced the raster vertex ID after VS preprocessing. */
+         NIR_PASS(_, rast, pan_nir_lower_vertex_id);
+
+         struct pan_varying_layout varying_layout;
+         pan_varying_collect_formats(&varying_layout, rast, PAN_ARCH);
+         pan_build_varying_layout_compact(&varying_layout, rast, PAN_ARCH);
+         inputs.varying_layout = &varying_layout;
+
+         struct panvk_shader_variant *rast_variant =
+            &shader->variants[PANVK_GS_VARIANT_RAST];
+         rast_variant->own_bin = true;
+         result = panvk_compile_nir(dev, rast, info->flags, &inputs, state,
+                                    noperspective_varyings, &shader->desc_info,
+                                    rast_variant);
+         /* GS image descriptors start at zero even when read by a HW VS. */
+         rast_variant->info.attribute_count =
+            shader->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG];
+      }
+
+      ralloc_free(rast);
+      if (result != VK_SUCCESS) {
+         panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+         return result;
+      }
+      break;
+   }
+#endif
 
    case MESA_SHADER_FRAGMENT: {
       struct panvk_shader_variant *variant =
@@ -2109,6 +2176,9 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       return result;
    }
 
+   if (stage == MESA_SHADER_GEOMETRY)
+      blob_copy_bytes(blob, &shader->gs_info, sizeof(shader->gs_info));
+
    panvk_shader_foreach_variant(shader, variant) {
       result = panvk_deserialize_shader_variant(vk_dev, blob, pAllocator,
                                                 variant);
@@ -2218,6 +2288,9 @@ panvk_shader_serialize(struct vk_device *vk_dev,
    blob_write_uint8(blob, vk_shader->stage);
 
    shader_desc_info_serialize(blob, shader);
+
+   if (vk_shader->stage == MESA_SHADER_GEOMETRY)
+      blob_write_bytes(blob, &shader->gs_info, sizeof(shader->gs_info));
 
    panvk_shader_foreach_variant(shader, variant) {
       panvk_shader_serialize_variant(vk_dev, variant, blob);

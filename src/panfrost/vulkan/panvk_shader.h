@@ -11,6 +11,7 @@
 #endif
 
 #include "compiler/pan_compiler.h"
+#include "poly/nir/poly_nir.h"
 
 #include "pan_desc.h"
 #include "pan_earlyzs.h"
@@ -177,8 +178,10 @@ struct panvk_graphics_sysvals {
     * layer, and filter primitives at the VS level.
     */
    int32_t layer_id;
+   uint32_t provoking_last;
 
    aligned_u64 poly_vertex_params_addr;
+   aligned_u64 poly_geometry_params_addr;
    aligned_u64 attribute_rate_table_addr;
 
    struct {
@@ -456,10 +459,18 @@ enum panvk_vs_variant {
    PANVK_VS_VARIANTS,
 };
 
+enum panvk_gs_variant {
+   /* The hardware vertex shader must be the first variant. */
+   PANVK_GS_VARIANT_RAST,
+   PANVK_GS_VARIANT_MAIN,
+   PANVK_GS_VARIANTS,
+};
+
 struct panvk_shader {
    struct vk_shader vk;
 
    struct panvk_shader_desc_info desc_info;
+   struct poly_gs_info gs_info;
 
    struct panvk_shader_variant variants[];
 };
@@ -470,12 +481,20 @@ panvk_shader_num_variants(mesa_shader_stage stage)
    if (stage == MESA_SHADER_VERTEX)
       return PANVK_VS_VARIANTS;
 
+   if (stage == MESA_SHADER_GEOMETRY)
+      return PANVK_GS_VARIANTS;
+
    return 1;
 }
 
 static const char *panvk_vs_shader_variant_name[] = {
    [PANVK_VS_VARIANT_HW] = NULL,
    [PANVK_VS_VARIANT_SW] = "sw",
+};
+
+static const char *panvk_gs_shader_variant_name[] = {
+   [PANVK_GS_VARIANT_RAST] = "rast",
+   [PANVK_GS_VARIANT_MAIN] = "main",
 };
 
 static const char *
@@ -489,6 +508,9 @@ panvk_shader_variant_name(const struct panvk_shader *shader,
       assert(i < ARRAY_SIZE(panvk_vs_shader_variant_name));
       return panvk_vs_shader_variant_name[i];
    }
+
+   if (shader->vk.stage == MESA_SHADER_GEOMETRY)
+      return panvk_gs_shader_variant_name[i];
 
    assert(panvk_shader_num_variants(shader->vk.stage) == 1);
 

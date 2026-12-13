@@ -874,6 +874,9 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.raw_vertex_offset,
                   info->vertex.raw_offset);
    set_gfx_sysval(cmdbuf, dirty_sysvals, layer_id, info->layer_id);
+   set_gfx_sysval(cmdbuf, dirty_sysvals, provoking_last,
+                  cmdbuf->vk.dynamic_graphics_state.rs.provoking_vertex ==
+                     VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
 #endif
 
    if (dyn_gfx_state_dirty(cmdbuf, CB_BLEND_CONSTANTS)) {
