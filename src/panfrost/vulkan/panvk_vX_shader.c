@@ -231,6 +231,31 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
 }
 
 #if PAN_ARCH < 9
+#if PAN_ARCH == 7
+/* The same FS can be linked with a VS or a GS at draw time. */
+static bool
+lower_fs_primitive_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_primitive_id)
+      return false;
+
+   nir_variable **varying = data;
+   if (!*varying) {
+      *varying = nir_variable_create(b->shader, nir_var_shader_in,
+                                     glsl_uint_type(), "gs_primitive_id");
+      (*varying)->data.location = VARYING_SLOT_PRIMITIVE_ID;
+      (*varying)->data.interpolation = INTERP_MODE_FLAT;
+   }
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *from_gs = load_sysval(b, graphics, 32, gs_writes_primitive_id);
+   nir_def *id = nir_bcsel(b, nir_i2b(b, from_gs), nir_load_var(b, *varying),
+                           &intr->def);
+   nir_def_rewrite_uses_after(&intr->def, id);
+   return true;
+}
+#endif
+
 static void
 filter_layer_position(nir_builder *b, nir_variable *layer, nir_variable *pos)
 {
@@ -1753,6 +1778,12 @@ panvk_compile_shader(struct panvk_device *dev,
                &variant->fs.tile_image_z_read,
                &variant->fs.tile_image_s_read);
 
+#if PAN_ARCH == 7
+      nir_variable *primitive_id = NULL;
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_fs_primitive_id,
+               nir_metadata_control_flow, &primitive_id);
+#endif
+
       /* Lower input intrinsics for fragment shaders early to get the max
        * number of varying loads, as this number is required during descriptor
        * lowering for v9+.
@@ -2680,7 +2711,7 @@ panvk_per_arch(link_shaders)(struct panvk_pool *desc_pool,
 
       const gl_varying_slot pos = fs_var->location;
       /* Skip special varyings. */
-      if (pos < VARYING_SLOT_VAR0)
+      if (pos < VARYING_SLOT_VAR0 && pos != VARYING_SLOT_PRIMITIVE_ID)
          continue;
 
       /* Special buffers are handled explicitly before this loop, everything
