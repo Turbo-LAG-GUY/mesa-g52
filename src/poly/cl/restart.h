@@ -163,43 +163,20 @@ poly_setup_unroll_for_draw(global struct poly_heap *heap,
    return (global uchar *)heap->base + old_heap_bottom_B;
 }
 
-static inline void
-poly_unroll_geometry(global uint32_t *out_draw,
-                     global struct poly_heap *heap,
-                     constant uint *in_draw,
-                     uint64_t index_buffer,
-                     uint32_t index_buffer_range_el,
-                     uint32_t in_index_size_B,
-                     uint32_t out_index_size_B,
-                     uint32_t restart_index,
-                     uint32_t flatshade_first,
-                     uint32_t emulate_flatshade_last,
-                     enum mesa_prim mode,
-                     local void *scratch)
+/* Decompose each restart-delimited segment into the caller's output buffer. */
+static inline uint
+poly_unroll_geometry_into(uintptr_t out_ptr, uint count, uint first_index,
+                          uint64_t index_buffer, uint index_buffer_range_el,
+                          uint in_index_size_B, uint out_index_size_B,
+                          uint restart_index, uint flatshade_first,
+                          uint emulate_flatshade_last, enum mesa_prim mode,
+                          local void *scratch)
 {
    uint tid = cl_local_id.x;
-   uint count = in_draw[0];
-
-   uintptr_t out_ptr;
-   if (tid == 0) {
-      out_ptr = (uintptr_t)poly_setup_unroll_for_draw(heap, in_draw, out_draw,
-                                                      mode, in_index_size_B,
-                                                      out_index_size_B);
-      if (get_num_sub_groups() > 1)
-         *(uintptr_t *)scratch = out_ptr;
-   }
-
-   if (get_num_sub_groups() > 1) {
-      barrier(CLK_LOCAL_MEM_FENCE);
-      out_ptr = *(uintptr_t *)scratch;
-   } else {
-      out_ptr = sub_group_broadcast(out_ptr, 0);
-   }
-
    uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
-      index_buffer, index_buffer_range_el, in_draw[2], in_index_size_B));
+      index_buffer, index_buffer_range_el, first_index, in_index_size_B));
    uint in_range_el = poly_index_buffer_range_el(
-      index_buffer_range_el, in_draw[2]);
+      index_buffer_range_el, first_index);
 
    uint out_prims = 0;
    uint needle = 0;
@@ -244,8 +221,48 @@ poly_unroll_geometry(global uint32_t *out_draw,
       needle = next_restart + 1;
    }
 
+   return out_prims * per_prim;
+}
+
+static inline void
+poly_unroll_geometry(global uint32_t *out_draw,
+                     global struct poly_heap *heap,
+                     constant uint *in_draw,
+                     uint64_t index_buffer,
+                     uint32_t index_buffer_range_el,
+                     uint32_t in_index_size_B,
+                     uint32_t out_index_size_B,
+                     uint32_t restart_index,
+                     uint32_t flatshade_first,
+                     uint32_t emulate_flatshade_last,
+                     enum mesa_prim mode,
+                     local void *scratch)
+{
+   uint tid = cl_local_id.x;
+   uint count = in_draw[0];
+
+   uintptr_t out_ptr;
+   if (tid == 0) {
+      out_ptr = (uintptr_t)poly_setup_unroll_for_draw(heap, in_draw, out_draw,
+                                                      mode, in_index_size_B,
+                                                      out_index_size_B);
+      if (get_num_sub_groups() > 1)
+         *(uintptr_t *)scratch = out_ptr;
+   }
+
+   if (get_num_sub_groups() > 1) {
+      barrier(CLK_LOCAL_MEM_FENCE);
+      out_ptr = *(uintptr_t *)scratch;
+   } else {
+      out_ptr = sub_group_broadcast(out_ptr, 0);
+   }
+
+   uint vertices = poly_unroll_geometry_into(
+      out_ptr, count, in_draw[2], index_buffer, index_buffer_range_el,
+      in_index_size_B, out_index_size_B, restart_index, flatshade_first,
+      emulate_flatshade_last, mode, scratch);
    if (tid == 0)
-      out_draw[0] = out_prims * per_prim;
+      out_draw[0] = vertices;
 }
 
 static inline void
