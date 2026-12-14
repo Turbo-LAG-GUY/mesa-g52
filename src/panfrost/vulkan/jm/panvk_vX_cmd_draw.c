@@ -1940,6 +1940,63 @@ patch_gs_compute(struct panvk_cmd_buffer *cmdbuf, uint64_t grid, uint64_t job,
    return cmdbuf->cur_batch->vtc_jc.job_index;
 }
 
+static VkResult
+panvk_add_gs_jobs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
+                  unsigned *dep)
+{
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   struct panvk_precomp_ctx precomp = panvk_per_arch(precomp_cs)(cmdbuf);
+   unsigned vertex_dep = *dep;
+   bool restart = draw->gs.restart.dst != 0;
+   VkResult result;
+   if (restart) {
+      draw->gs.restart.vp = draw->gs.vertex_params.gpu;
+      draw->gs.restart.gs = draw->gs.geometry_params.gpu;
+      panlib_gs_unroll_restart_struct(
+         &precomp, panlib_1d_with_jm_deps(1, 0, vertex_dep),
+         PANLIB_BARRIER_NONE, draw->gs.restart);
+      vertex_dep = batch->vtc_jc.job_index;
+   }
+   if (panvk_shader_sw_variant(cmdbuf->state.gfx.vs.shader)) {
+      struct pan_ptr sw_job;
+      result = panvk_draw_prepare_sw_vs_job(cmdbuf, draw, 0, &sw_job);
+      if (result != VK_SUCCESS)
+         return result;
+      assert(sw_job.gpu);
+      if (restart)
+         vertex_dep = patch_gs_compute(cmdbuf, draw->gs.vertex_params.gpu +
+            offsetof(struct poly_vertex_params, grid), sw_job.gpu, vertex_dep);
+      vertex_dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE,
+                                  false, restart, 0, vertex_dep, &sw_job, false);
+   }
+
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+   if (gs->gs_info.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      const struct panvk_shader_variant *main =
+         panvk_shader_gs_main_variant(gs);
+      const struct poly_geometry_params *params = draw->gs.geometry_params.cpu;
+      const struct panvk_shader_desc_state *desc = &cmdbuf->state.gfx.gs.desc;
+      struct pan_ptr push, job;
+      result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
+         cmdbuf, main, &push, 1);
+      if (result != VK_SUCCESS)
+         return result;
+      result = panvk_draw_prepare_compute_job(
+         cmdbuf, main, desc, params->grid[0], params->grid[1],
+         desc->img_attrib_table, desc->tables[PANVK_BIFROST_DESC_TABLE_IMG],
+         push.gpu, draw->tls, &job);
+      if (result != VK_SUCCESS)
+         return result;
+      if (restart)
+         vertex_dep = patch_gs_compute(cmdbuf, draw->gs.geometry_params.gpu +
+            offsetof(struct poly_geometry_params, grid), job.gpu, vertex_dep);
+      vertex_dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, false,
+                                  restart, 0, vertex_dep, &job, false);
+   }
+   *dep = vertex_dep;
+   return VK_SUCCESS;
+}
+
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
@@ -1973,49 +2030,9 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    bool restart = draw->gs.restart.dst != 0;
    struct panvk_precomp_ctx precomp = panvk_per_arch(precomp_cs)(cmdbuf);
    if (draw->gs.active) {
-      if (restart) {
-         draw->gs.restart.vp = draw->gs.vertex_params.gpu;
-         draw->gs.restart.gs = draw->gs.geometry_params.gpu;
-         panlib_gs_unroll_restart_struct(&precomp, panlib_1d_with_jm_deps(1, 0, vertex_dep),
-                                         PANLIB_BARRIER_NONE, draw->gs.restart);
-         vertex_dep = batch->vtc_jc.job_index;
-      }
-      if (panvk_shader_sw_variant(cmdbuf->state.gfx.vs.shader)) {
-         struct pan_ptr sw_job;
-         result = panvk_draw_prepare_sw_vs_job(cmdbuf, draw, 0, &sw_job);
-         if (result != VK_SUCCESS)
-            return;
-         assert(sw_job.gpu);
-         if (restart)
-            vertex_dep = patch_gs_compute(cmdbuf, draw->gs.vertex_params.gpu +
-               offsetof(struct poly_vertex_params, grid), sw_job.gpu, vertex_dep);
-         vertex_dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE,
-                                     false, restart, 0, vertex_dep, &sw_job, false);
-      }
-
-      const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
-      if (gs->gs_info.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-         const struct panvk_shader_variant *main =
-            panvk_shader_gs_main_variant(gs);
-         const struct poly_geometry_params *params = draw->gs.geometry_params.cpu;
-         const struct panvk_shader_desc_state *desc = &cmdbuf->state.gfx.gs.desc;
-         struct pan_ptr push, job;
-         result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
-            cmdbuf, main, &push, 1);
-         if (result != VK_SUCCESS)
-            return;
-         result = panvk_draw_prepare_compute_job(
-            cmdbuf, main, desc, params->grid[0], params->grid[1],
-            desc->img_attrib_table, desc->tables[PANVK_BIFROST_DESC_TABLE_IMG],
-            push.gpu, draw->tls, &job);
-         if (result != VK_SUCCESS)
-            return;
-         if (restart)
-            vertex_dep = patch_gs_compute(cmdbuf, draw->gs.geometry_params.gpu +
-               offsetof(struct poly_geometry_params, grid), job.gpu, vertex_dep);
-         vertex_dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, false,
-                                     restart, 0, vertex_dep, &job, false);
-      }
+      result = panvk_add_gs_jobs(cmdbuf, draw, &vertex_dep);
+      if (result != VK_SUCCESS)
+         return;
    }
 
    if (draw->jobs.frag_copy_desc.gpu) {
