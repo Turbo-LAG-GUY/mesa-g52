@@ -784,7 +784,6 @@ panvk_draw_prepare_sw_attribs(struct panvk_cmd_buffer *cmdbuf,
             &vi->bindings[binding_idx];
          const struct panvk_attrib_buf *buf =
             &cmdbuf->state.gfx.vb.bufs[binding_idx];
-         unsigned stride = dyns->vi_binding_strides[binding_idx];
          bool per_instance =
             binding->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
          enum pipe_format format =
@@ -792,7 +791,6 @@ panvk_draw_prepare_sw_attribs(struct panvk_cmd_buffer *cmdbuf,
          uint32_t offset = attrib_info->offset + (buf->address & 63);
 
          if (per_instance) {
-            offset += draw->sw.base_instance * stride;
             rate_table->per_instance |= BITFIELD_BIT(i);
             rate_table->divisor[i] = binding->divisor;
          }

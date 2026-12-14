@@ -1499,9 +1499,10 @@ lower_sw_vs_input_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                nir_u2u64(b, nir_imul_imm(b, handle, 4))));
 
    nir_def *per_instance = nir_i2b(b, nir_iand_imm(b, nir_ushr(b, mask, handle), 1));
-   nir_def *instance_elem =
+   nir_def *base = load_sysval(b, graphics, 32, vs.base_instance);
+   nir_def *instance_elem = nir_iadd(b, base,
       nir_bcsel(b, nir_ieq_imm(b, divisor, 0), nir_imm_int(b, 0),
-                nir_udiv(b, nir_load_instance_id(b), divisor));
+                nir_udiv(b, nir_load_instance_id(b), divisor)));
    nir_def *elem = nir_bcsel(b, per_instance, instance_elem, nir_load_vertex_id(b));
 
    /* The hardware doesn't have a component field so we have to load it all
