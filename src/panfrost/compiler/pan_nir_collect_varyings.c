@@ -352,7 +352,8 @@ pan_varying_collect_formats(struct pan_varying_layout *layout, nir_shader *nir,
       assert(count <= ARRAY_SIZE(layout->slots));
       assert(layout->slots[idx].alu_type == nir_type_invalid);
 
-      if (BITFIELD64_BIT(i) & PAN_HARDWARE_VARYING_BITS) {
+      if ((BITFIELD64_BIT(i) & PAN_HARDWARE_VARYING_BITS) &&
+          !(arch < 9 && i == VARYING_SLOT_PRIMITIVE_ID)) {
          layout->slots[idx] = hw_varying_slot(arch, nir->info.stage, i);
       } else {
          nir_alu_type type = nir_alu_type_get_base_type(slots[i].type);
