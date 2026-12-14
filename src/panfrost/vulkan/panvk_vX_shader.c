@@ -231,6 +231,16 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
 }
 
 #if PAN_ARCH < 9
+static void
+filter_layer_position(nir_builder *b, nir_variable *layer, nir_variable *pos)
+{
+   nir_def *matches = nir_ieq(b, nir_load_var(b, layer),
+                              load_sysval(b, graphics, 32, layer_id));
+   nir_def *culled = nir_imm_vec4(b, INFINITY, INFINITY, INFINITY, 1.0f);
+   nir_store_var(b, pos, nir_bcsel(b, matches, nir_load_var(b, pos), culled),
+                 0xf);
+}
+
 static bool
 lower_layer_writes(nir_shader *nir)
 {
@@ -258,19 +268,27 @@ lower_layer_writes(nir_shader *nir)
    };
 
    nir_builder b = nir_builder_create(impl);
-   nir_foreach_pred(block, impl->end_block) {
-      b.cursor = nir_after_block_before_jump(block);
-
-      nir_def *layer = nir_load_var(&b, layer_var);
-      nir_def *ref_layer = load_sysval(&b, graphics, 32, layer_id);
-
-      nir_push_if(&b, nir_ine(&b, layer, ref_layer));
-      nir_def *inf_pos = nir_imm_vec4(&b, INFINITY, INFINITY, INFINITY, 1.0f);
-      nir_store_var(&b, pos_var, inf_pos, 0xf);
-      nir_pop_if(&b, NULL);
+   if (nir->info.stage == MESA_SHADER_GEOMETRY) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_emit_vertex ||
+                op == nir_intrinsic_emit_vertex_with_counter) {
+               b.cursor = nir_before_instr(instr);
+               filter_layer_position(&b, layer_var, pos_var);
+            }
+         }
+      }
+   } else {
+      nir_foreach_pred(block, impl->end_block) {
+         b.cursor = nir_after_block_before_jump(block);
+         filter_layer_position(&b, layer_var, pos_var);
+      }
    }
 
-   nir_progress(true, impl, nir_metadata_none);
+   nir_progress(true, impl, nir_metadata_control_flow);
 
    /* Finally, fix up any references to layer, which is now a temporary */
    nir_fixup_deref_modes(nir);
