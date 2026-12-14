@@ -457,6 +457,89 @@ panlib_gather_adjacency(constant uint *cmd, global VkDrawIndexedIndirectCommand 
    out->firstInstance = cmd[size ? 4 : 3];
 }
 
+/* One Bifrost subgroup shares the restart scan. Scratch for the expanded
+ * index list and the raster jobs was sized from the direct draw's bound.
+ */
+KERNEL(8)
+panlib_gs_unroll_restart(global struct poly_vertex_params *vp,
+                         global struct poly_geometry_params *gs,
+                         uint64_t src, uint64_t dst, uint32_t range,
+                         uint32_t count, uint32_t index_size,
+                         uint32_t topology, uint32_t flatshade_first,
+                         uint32_t shape, uint32_t max_indices)
+{
+   POLY_DECL_UNROLL_RESTART_SCRATCH(scratch, 8);
+   uint vertices = poly_unroll_geometry_into(
+      dst, count, 0, src, range, index_size, 4,
+      UINT32_MAX >> ((4 - index_size) * 8), flatshade_first, false,
+      topology, scratch);
+   if (cl_local_id.x == 0) {
+      uint instances = vp->grid[1];
+      poly_vertex_params_set_draw(vp, vertices, instances);
+      if (vertices)
+         poly_geometry_params_set_draw(gs, gs->input_topology, shape, max_indices,
+                                       vertices, instances);
+      else
+         gs->input_primitives = gs->grid[0] = 0;
+   }
+}
+
+KERNEL(1)
+panlib_gs_patch_compute(constant uint *grid, global uint8_t *job)
+{
+   panlib_patch_job_type_header((global struct mali_job_header_packed *)job,
+                                grid[0] ? MALI_JOB_TYPE_COMPUTE : MALI_JOB_TYPE_NULL);
+   if (grid[0]) {
+      global struct mali_invocation_packed *inv =
+         (global struct mali_invocation_packed *)(job + pan_section_offset(COMPUTE_JOB, INVOCATION));
+      pan_pack_work_groups_compute(inv, grid[0], grid[1], 1, 1, 1, 1, false, false);
+   }
+}
+
+KERNEL(1)
+panlib_gs_patch_raster(constant struct poly_geometry_params *gs,
+                       global uint8_t *idvs, global uint8_t *vertex,
+                       global uint8_t *tiler, uint32_t shape,
+                       uint32_t vertex_stride, uint32_t static_range)
+{
+   bool active = gs->input_primitives != 0;
+   panlib_patch_job_type_header((global struct mali_job_header_packed *)idvs,
+                                active ? MALI_JOB_TYPE_INDEXED_VERTEX : MALI_JOB_TYPE_NULL);
+   panlib_patch_job_type_header((global struct mali_job_header_packed *)vertex,
+                                active ? MALI_JOB_TYPE_VERTEX : MALI_JOB_TYPE_NULL);
+   panlib_patch_job_type_header((global struct mali_job_header_packed *)tiler,
+                                active ? MALI_JOB_TYPE_TILER : MALI_JOB_TYPE_NULL);
+   if (!active)
+      return;
+
+   uint range = gs->draw.index_count;
+   if (shape == POLY_GS_SHAPE_STATIC_INDEXED)
+      range = static_range;
+   else if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED)
+      range = (vertex_stride << gs->primitives_log2) * gs->grid[1];
+
+   struct mali_invocation_packed inv;
+   pan_pack_work_groups_compute(&inv, 1, range, gs->draw.instance_count,
+                                1, 1, 1, true, false);
+   if (vertex)
+      memcpy(vertex + pan_section_offset(COMPUTE_JOB, INVOCATION), &inv, sizeof(inv));
+   if (tiler)
+      memcpy(tiler + pan_section_offset(TILER_JOB, INVOCATION), &inv, sizeof(inv));
+   if (idvs)
+      memcpy(idvs + pan_section_offset(INDEXED_VERTEX_JOB, INVOCATION), &inv, sizeof(inv));
+
+   if (idvs || tiler) {
+      global struct mali_primitive_packed *prim =
+         (global struct mali_primitive_packed *)(idvs ? idvs + pan_section_offset(INDEXED_VERTEX_JOB, PRIMITIVE)
+                               : tiler + pan_section_offset(TILER_JOB, PRIMITIVE));
+      pan_unpack(prim, PRIMITIVE, initial);
+      pan_pack(prim, PRIMITIVE, cfg) {
+         memcpy(&cfg, &initial, sizeof(cfg));
+         cfg.index_count = gs->draw.index_count;
+      }
+   }
+}
+
 static void
 panlib_patch_draw(struct panlib_draw_info *draw)
 {
