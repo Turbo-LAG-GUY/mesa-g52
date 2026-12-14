@@ -484,6 +484,122 @@ panlib_gs_unroll_restart(global struct poly_vertex_params *vp,
    }
 }
 
+/* Set up the software vertex and geometry stages from GPU-owned counts. */
+KERNEL(1)
+panlib_gs_setup_indirect(
+   constant uint *cmd, global struct poly_vertex_params *vp,
+   global struct poly_geometry_params *gs, global struct poly_heap *heap,
+   uint64_t index_buffer,
+   global struct libpan_draw_helper_index_min_max_result *bounds,
+   global uint *sw_first_vertex, global uint *sw_base_instance,
+   uint64_t vs_outputs, uint32_t index_range, uint32_t index_size,
+   uint32_t prim, uint32_t shape, uint32_t max_indices,
+   uint32_t vertex_stride, uint32_t static_range,
+   uint32_t varying_stride, uint32_t layers)
+{
+   uint count = cmd[0], instances = cmd[1];
+   uint prims = u_decomposed_prims_for_vertices(prim, count);
+   bool valid =
+      count && instances && prims && count <= INT32_MAX &&
+      util_logbase2_ceil(count) + util_logbase2_ceil(instances) < 32 &&
+      (uint64_t)prims * instances * max_indices <= UINT32_MAX;
+
+   /* Include the raster helpers' allocations for every layer. All jobs for
+    * this draw run in an isolated heap batch, so no other draw can race this
+    * check. Use wide arithmetic before Poly's 32-bit size calculations.
+    */
+   if (valid) {
+      uint64_t range =
+         poly_gs_rast_vertices(shape, max_indices, prims, instances);
+      uint rast_instances =
+         poly_gs_rast_instances(shape, max_indices, prims, instances);
+      if (shape == POLY_GS_SHAPE_STATIC_INDEXED)
+         range = static_range;
+      else if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED)
+         range =
+            ((uint64_t)vertex_stride << util_logbase2_ceil(prims)) * instances;
+      valid = range && range <= INT32_MAX;
+      if (valid) {
+         /* The raster helpers align instanced IDVS draws to 4 vertices. */
+         uint padded = rast_instances == 1 ? range :
+                       pan_padded_vertex_count(ALIGN_POT(range, 4));
+         uint64_t slots = (uint64_t)padded * rast_instances;
+         uint64_t bytes =
+            (uint64_t)count * instances * poly_tcs_in_size(1, vs_outputs);
+         if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED)
+            bytes += (uint64_t)prims * instances * max_indices * 4 + 16;
+         bytes += slots * varying_stride * layers +
+                  (uint64_t)layers * PANLIB_VARY_BUF_MAX * 64 + 16;
+         uint invocation_bits =
+            util_logbase2_ceil(padded) + util_logbase2_ceil(rast_instances);
+         valid = invocation_bits < 32 && bytes < heap->size &&
+                 heap->bottom < heap->size - bytes;
+      }
+   }
+   if (valid) {
+      poly_gs_setup_indirect_inner(
+         index_buffer, count, instances, index_size ? cmd[2] : 0, vp, gs, heap,
+         vs_outputs, index_size, index_range, prim, false, max_indices, shape);
+   } else {
+      /* Do not allocate even an empty index buffer when the heap is full. */
+      poly_vertex_params_set_draw(vp, 0, 0);
+      gs->input_primitives = 0;
+      gs->draw.index_count = gs->draw.instance_count = 0;
+      gs->grid[0] = gs->grid[1] = 0;
+   }
+   if (sw_first_vertex)
+      *sw_first_vertex = cmd[index_size ? 3 : 2];
+   if (sw_base_instance)
+      *sw_base_instance = cmd[index_size ? 4 : 3];
+   if (bounds) {
+      uint range =
+         valid ? (vertex_stride << gs->primitives_log2) * gs->grid[1] : 0;
+      bounds->min = range ? 0 : 1;
+      bounds->max = range ? range - 1 : 0;
+   }
+}
+
+/* Avoid the subgroup broadcast in poly_unroll_geometry: v7 cannot compile
+ * its eight-lane CLPER. The workgroup shares the descriptor through memory.
+ */
+KERNEL(8)
+panlib_gs_unroll_indirect(constant uint *cmd, global uint *out_draw,
+                          global struct poly_heap *heap, uint64_t src,
+                          uint32_t range, uint32_t index_size,
+                          uint32_t topology, uint32_t flatshade_first)
+{
+   POLY_DECL_UNROLL_RESTART_SCRATCH(scratch, 8);
+   if (cl_local_id.x == 0) {
+      uint64_t capacity =
+         (uint64_t)u_decomposed_prims_for_vertices(topology, cmd[0]) *
+         mesa_vertices_per_prim(topology);
+      /* One lane checks and allocates, so every lane observes the same heap
+       * bottom and takes the same path through the unroll's barriers.
+       */
+      uint64_t bytes = capacity * 4 + 16;
+      bool active = cmd[1] && capacity && bytes < heap->size &&
+                    heap->bottom < heap->size - bytes;
+      if (active) {
+         poly_setup_unroll_for_draw(heap, cmd, out_draw, topology,
+                                    index_size, 4);
+      } else {
+         out_draw[0] = out_draw[1] = out_draw[2] = 0;
+         out_draw[3] = cmd[3];
+         out_draw[4] = cmd[4];
+      }
+   }
+   barrier(CLK_GLOBAL_MEM_FENCE);
+   if (!out_draw[1])
+      return;
+   uint vertices = poly_unroll_geometry_into(
+      (uintptr_t)heap->base + (uint64_t)out_draw[2] * 4,
+      cmd[0], cmd[2], src, range, index_size, 4,
+      UINT32_MAX >> ((4 - index_size) * 8), flatshade_first, false,
+      topology, scratch);
+   if (cl_local_id.x == 0)
+      out_draw[0] = vertices;
+}
+
 KERNEL(1)
 panlib_gs_patch_compute(constant uint *grid, global uint8_t *job)
 {

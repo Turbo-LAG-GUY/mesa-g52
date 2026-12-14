@@ -85,12 +85,16 @@ struct panvk_draw_data {
    } indirect_info;
    struct {
       bool active;
+      bool indirect;
+      struct panlib_gs_setup_indirect_args setup;
+      struct panlib_gs_unroll_indirect_args unroll;
+      struct pan_ptr bounds;
       struct panlib_gs_unroll_restart_args restart;
       struct pan_ptr vertex_params;
       struct pan_ptr geometry_params;
    } gs;
 
-   /* Direct draws only; vertex_count is 0 for indirect draws. */
+   /* Input draw parameters; indirect GS jobs start with placeholder counts. */
    struct {
       uint32_t vertex_count;   /* vertexCount, or indexCount */
       uint32_t instance_count;
@@ -1370,9 +1374,132 @@ panvk_set_sw_index_buffer(struct poly_vertex_params *vp,
 }
 
 static VkResult
+panvk_draw_prepare_gs_indirect_params(struct panvk_cmd_buffer *cmdbuf,
+                                      struct panvk_draw_data *draw)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
+   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+   const struct poly_gs_info *info = &gs->gs_info;
+   const struct panvk_shader_variant *sw = panvk_shader_sw_variant(vs);
+   if (vs->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG] ||
+       !info->max_indices)
+      return VK_SUCCESS;
+
+   uint64_t outputs = sw ? sw->info.outputs_written : 0;
+   enum mesa_prim prim = panvk_get_client_prim(cmdbuf);
+   unsigned size = draw->info.index.index_size;
+   bool restart = size && draw->info.index.restart_enable;
+   uint64_t cmd = draw->info.indirect.buffer_dev_addr;
+   uint64_t index_buffer = draw->info.index.buffer_dev_addr;
+   uint32_t range =
+      size ? MIN2(UINT32_MAX, draw->info.index.buffer_size / size) : 0;
+   uint64_t heap = panvk_priv_mem_dev_addr(dev->poly_heap.state);
+   if (restart) {
+      struct pan_ptr out = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 8);
+      if (!out.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      draw->gs.unroll = (struct panlib_gs_unroll_indirect_args){
+         .cmd = cmd, .out_draw = out.gpu, .heap = heap,
+         .src = index_buffer, .range = range, .index_size = size,
+         .topology = prim,
+         .flatshade_first =
+            cmdbuf->vk.dynamic_graphics_state.rs.provoking_vertex ==
+            VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
+      };
+      cmd = out.gpu;
+      index_buffer = dev->poly_heap.buffer->addr.dev;
+      size = 4;
+      range = PANVK_POLY_HEAP_SIZE / size;
+      prim = u_decomposed_prim(prim);
+   }
+
+   const uint32_t wg_size[3] = {1, 1, 1};
+   struct poly_vertex_params vp;
+   poly_vertex_params_init(&vp, outputs, wg_size);
+   vp.index_size_B = size;
+   struct poly_geometry_params params;
+   poly_geometry_params_init(&params, prim, wg_size);
+   /* Compute jobs must be valid before their GPU-side invocation patch. */
+   vp.grid[0] = vp.grid[1] = params.grid[0] = params.grid[1] = 1;
+
+   unsigned index_size = poly_gs_index_size(info->shape);
+   struct pan_ptr indices = {0};
+   uint32_t static_range = 0;
+   if (index_size) {
+      draw->gs.bounds = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc,
+         sizeof(struct libpan_draw_helper_index_min_max_result), 8);
+      if (!draw->gs.bounds.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   if (info->shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+      for (unsigned i = 0; i < info->max_indices; ++i) {
+         if (info->topology[i] != UINT8_MAX)
+            static_range = MAX2(static_range, info->topology[i] + 1u);
+      }
+      if (!static_range)
+         return VK_SUCCESS;
+      indices = panvk_cmd_upload_dev_mem(cmdbuf, desc, info->topology,
+                                         info->max_indices, 64);
+      if (!indices.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      *(struct libpan_draw_helper_index_min_max_result *)draw->gs.bounds.cpu =
+         (struct libpan_draw_helper_index_min_max_result){0, static_range - 1};
+   } else if (info->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      indices.gpu = dev->poly_heap.buffer->addr.dev;
+   }
+
+   draw->gs.vertex_params =
+      panvk_cmd_upload_dev_mem(cmdbuf, desc, &vp, sizeof(vp), 8);
+   draw->gs.geometry_params =
+      panvk_cmd_upload_dev_mem(cmdbuf, desc, &params, sizeof(params), 8);
+   if (!draw->gs.vertex_params.gpu || !draw->gs.geometry_params.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   unsigned stride = 0;
+   for (unsigned i = 0; i < PANVK_VARY_BUF_MAX; ++i)
+      stride += cmdbuf->state.gfx.link.buf_strides[i];
+   draw->gs.setup = (struct panlib_gs_setup_indirect_args){
+      .cmd = cmd, .vp = draw->gs.vertex_params.gpu,
+      .gs = draw->gs.geometry_params.gpu, .heap = heap,
+      .index_buffer = index_buffer,
+      .bounds = info->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED ?
+                   draw->gs.bounds.gpu : 0,
+      .vs_outputs = outputs, .index_range = range, .index_size = size,
+      .prim = prim, .shape = info->shape, .max_indices = info->max_indices,
+      .vertex_stride = info->vertex_id_stride, .static_range = static_range,
+      .varying_stride = stride,
+      .layers =
+         draw_layer_count(cmdbuf, panvk_shader_last_vertex_variant(vs, gs)),
+   };
+   draw->gs.active = draw->gs.indirect = true;
+   cmdbuf->state.gfx.sysvals.poly_vertex_params_addr =
+      draw->gs.vertex_params.gpu;
+   cmdbuf->state.gfx.sysvals.poly_geometry_params_addr =
+      draw->gs.geometry_params.gpu;
+   draw->sw.vertex_count = draw->sw.instance_count = 1;
+   draw->info = (struct panvk_draw_info){
+      .indirect.buffer_dev_addr = draw->gs.geometry_params.gpu +
+                                  offsetof(struct poly_geometry_params, draw),
+      .index.buffer_dev_addr = indices.gpu,
+      .index.buffer_size = info->shape == POLY_GS_SHAPE_STATIC_INDEXED ?
+                           info->max_indices : PANVK_POLY_HEAP_SIZE,
+      .index.index_size = index_size,
+      .index.restart_enable = index_size != 0,
+      .prim = info->mode,
+   };
+   return VK_SUCCESS;
+}
+
+static VkResult
 panvk_draw_prepare_gs_params(struct panvk_cmd_buffer *cmdbuf,
                              struct panvk_draw_data *draw)
 {
+   if (is_indirect_draw(draw))
+      return panvk_draw_prepare_gs_indirect_params(cmdbuf, draw);
+
    const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
    const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
    const struct poly_gs_info *info = &gs->gs_info;
@@ -1580,7 +1707,8 @@ panvk_draw_prepare_compute_job(struct panvk_cmd_buffer *cmdbuf,
 static VkResult
 panvk_draw_prepare_sw_vs_job(struct panvk_cmd_buffer *cmdbuf,
                              struct panvk_draw_data *draw,
-                             uint64_t output_buffer, struct pan_ptr *job)
+                             uint64_t output_buffer, struct pan_ptr *job,
+                             uint64_t *push_addr)
 {
    *job = (struct pan_ptr){0};
 
@@ -1637,6 +1765,9 @@ panvk_draw_prepare_sw_vs_job(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.sysvals.vs.base_instance = base_instance;
    if (result != VK_SUCCESS)
       return result;
+
+   if (push_addr)
+      *push_addr = push.gpu;
 
    return panvk_draw_prepare_compute_job(
       cmdbuf, sw, &cmdbuf->state.gfx.vs.desc, draw->sw.vertex_count,
@@ -1942,14 +2073,22 @@ patch_gs_compute(struct panvk_cmd_buffer *cmdbuf, uint64_t grid, uint64_t job,
 
 static VkResult
 panvk_add_gs_jobs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
-                  unsigned *dep)
+                  unsigned heap_dep, unsigned *dep)
 {
    struct panvk_batch *batch = cmdbuf->cur_batch;
    struct panvk_precomp_ctx precomp = panvk_per_arch(precomp_cs)(cmdbuf);
    unsigned vertex_dep = *dep;
-   bool restart = draw->gs.restart.dst != 0;
+   bool patch = draw->gs.restart.dst || draw->gs.indirect;
    VkResult result;
-   if (restart) {
+   struct pan_ptr sw_job = {0};
+   uint64_t sw_push = 0;
+   if (panvk_shader_sw_variant(cmdbuf->state.gfx.vs.shader)) {
+      result = panvk_draw_prepare_sw_vs_job(cmdbuf, draw, 0, &sw_job, &sw_push);
+      if (result != VK_SUCCESS)
+         return result;
+      assert(sw_job.gpu);
+   }
+   if (draw->gs.restart.dst) {
       draw->gs.restart.vp = draw->gs.vertex_params.gpu;
       draw->gs.restart.gs = draw->gs.geometry_params.gpu;
       panlib_gs_unroll_restart_struct(
@@ -1957,17 +2096,34 @@ panvk_add_gs_jobs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
          PANLIB_BARRIER_NONE, draw->gs.restart);
       vertex_dep = batch->vtc_jc.job_index;
    }
-   if (panvk_shader_sw_variant(cmdbuf->state.gfx.vs.shader)) {
-      struct pan_ptr sw_job;
-      result = panvk_draw_prepare_sw_vs_job(cmdbuf, draw, 0, &sw_job);
-      if (result != VK_SUCCESS)
-         return result;
-      assert(sw_job.gpu);
-      if (restart)
+   if (draw->gs.indirect) {
+      const struct panvk_shader_variant *sw =
+         panvk_shader_sw_variant(cmdbuf->state.gfx.vs.shader);
+      if (sw && shader_uses_sysval(sw, graphics, vs.first_vertex))
+         draw->gs.setup.sw_first_vertex =
+            sw_push + shader_remapped_sysval_offset(
+                         sw, sysval_offset(graphics, vs.first_vertex));
+      if (sw && shader_uses_sysval(sw, graphics, vs.base_instance))
+         draw->gs.setup.sw_base_instance =
+            sw_push + shader_remapped_sysval_offset(
+                         sw, sysval_offset(graphics, vs.base_instance));
+      if (draw->gs.unroll.out_draw) {
+         panlib_gs_unroll_indirect_struct(&precomp,
+            panlib_1d_with_jm_deps(1, heap_dep, vertex_dep),
+            PANLIB_BARRIER_NONE, draw->gs.unroll);
+         vertex_dep = batch->vtc_jc.job_index;
+      }
+      panlib_gs_setup_indirect_struct(&precomp,
+         panlib_1d_with_jm_deps(1, heap_dep, vertex_dep),
+         PANLIB_BARRIER_NONE, draw->gs.setup);
+      vertex_dep = batch->vtc_jc.job_index;
+   }
+   if (sw_job.gpu) {
+      if (patch)
          vertex_dep = patch_gs_compute(cmdbuf, draw->gs.vertex_params.gpu +
             offsetof(struct poly_vertex_params, grid), sw_job.gpu, vertex_dep);
       vertex_dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE,
-                                  false, restart, 0, vertex_dep, &sw_job, false);
+                                  false, patch, 0, vertex_dep, &sw_job, false);
    }
 
    const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
@@ -1987,11 +2143,11 @@ panvk_add_gs_jobs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
          push.gpu, draw->tls, &job);
       if (result != VK_SUCCESS)
          return result;
-      if (restart)
+      if (patch)
          vertex_dep = patch_gs_compute(cmdbuf, draw->gs.geometry_params.gpu +
             offsetof(struct poly_geometry_params, grid), job.gpu, vertex_dep);
       vertex_dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, false,
-                                  restart, 0, vertex_dep, &job, false);
+                                  patch, 0, vertex_dep, &job, false);
    }
    *dep = vertex_dep;
    return VK_SUCCESS;
@@ -2030,9 +2186,10 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    bool restart = draw->gs.restart.dst != 0;
    struct panvk_precomp_ctx precomp = panvk_per_arch(precomp_cs)(cmdbuf);
    if (draw->gs.active) {
-      result = panvk_add_gs_jobs(cmdbuf, draw, &vertex_dep);
+      result = panvk_add_gs_jobs(cmdbuf, draw, 0, &vertex_dep);
       if (result != VK_SUCCESS)
          return;
+
    }
 
    if (draw->jobs.frag_copy_desc.gpu) {
@@ -2106,9 +2263,6 @@ static void
 panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
                         struct panvk_draw_data *draw)
 {
-   if (cmdbuf->state.gfx.gs.shader)
-      return;
-
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    const struct panvk_shader_variant *vs =
       panvk_shader_last_vertex_variant(cmdbuf->state.gfx.vs.shader,
@@ -2124,8 +2278,18 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.fs.required =
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
 
+   /* GS setup checks the remaining heap space before allocating. Give it
+    * exclusive use so an earlier indirect helper cannot allocate afterwards.
+    */
+   if (cmdbuf->state.gfx.gs.shader && cmdbuf->state.uses_poly_heap) {
+      panvk_per_arch(cmd_close_batch)(cmdbuf);
+      panvk_per_arch(cmd_open_batch)(cmdbuf);
+      cmdbuf->state.uses_poly_heap = false;
+   }
+
    result = prepare_draw(cmdbuf, draw);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS ||
+       (cmdbuf->state.gfx.gs.shader && !draw->gs.active))
       return;
 
    struct panvk_batch *batch = cmdbuf->cur_batch;
@@ -2153,9 +2317,14 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    const uint32_t enabled_layer_count = draw_layer_count(cmdbuf, vs);
 
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   uint64_t index_min_max_res_ptr = 0;
+   uint64_t index_min_max_res_ptr = draw->gs.bounds.gpu;
    uint32_t job_before_indirect_helper = copy_desc_job_id;
-   if (mesa_prim_has_adjacency(draw->info.prim)) {
+   if (draw->gs.active) {
+      result = panvk_add_gs_jobs(cmdbuf, draw, init_heap_job_id,
+                                 &job_before_indirect_helper);
+      if (result != VK_SUCCESS)
+         return;
+   } else if (mesa_prim_has_adjacency(draw->info.prim)) {
       struct pan_ptr cmd = panvk_cmd_alloc_dev_mem(
          cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 8);
       struct pan_ptr bounds = panvk_cmd_alloc_dev_mem(
@@ -2246,8 +2415,8 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
       assert(draw->info.indirect.buffer_dev_addr != 0 ||
              draw->info.index.index_size);
 
-      uint32_t attrib_bufs_valid = vi->bindings_valid;
-      uint32_t attribs_valid = vi->attributes_valid;
+      uint32_t attrib_bufs_valid = draw->gs.active ? 0 : vi->bindings_valid;
+      uint32_t attribs_valid = draw->gs.active ? 0 : vi->attributes_valid;
       uint64_t first_vertex_sysval = 0x8ull << 60;
       uint64_t first_instance_sysval = 0x8ull << 60;
       uint64_t raw_vertex_offset_sysval = 0x8ull << 60;
@@ -2347,7 +2516,8 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    }
 
    /*
-    * We split every ~1024 indirect draw.
+    * Split after each GS indirect draw: GPU-owned counts can consume the
+    * entire heap. For other indirect draws, split every ~1024 draws.
     * This is here for multiple reasons:
     * - The heap offset need to be reset at some point to avoid going outside of
     * bounds.
@@ -2356,7 +2526,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
     * the same time, because of how TLS works on Mali, we should not split too
     * much as this will cause the TLS budget to go crazy.
     */
-   if (batch->vtc_jc.job_index > (5 * 1024)) {
+   if (draw->gs.active || batch->vtc_jc.job_index > (5 * 1024)) {
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
       cmdbuf->state.uses_poly_heap = false;
