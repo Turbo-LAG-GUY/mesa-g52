@@ -389,6 +389,74 @@ panlib_patch_job_type_header(global struct mali_job_header_packed *desc,
    }
 }
 
+/* Avoid cross-lane communication: precompiled v7 kernels only support CLPER
+ * within a quad, while this gather processes a whole draw.
+ */
+KERNEL(1)
+panlib_gather_adjacency(constant uint *cmd, global VkDrawIndexedIndirectCommand *out,
+                        global struct poly_heap *heap, uint64_t index_buffer,
+                        global struct libpan_draw_helper_index_min_max_result *bounds,
+                        uint32_t range, uint32_t size, uint32_t restart,
+                        uint32_t topology)
+{
+   uint count = cmd[0];
+   uint capacity = pan_adjacency_vertex_count(topology, count);
+   /* A marker between two even-length triangle strips needs its own
+    * output slot. Keeping the original count also bounds all markers.
+    */
+   if (restart && topology == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY)
+      capacity = count;
+   uint offset = 0;
+   if (capacity && cmd[1]) {
+      if (capacity > (heap->size - 16) / sizeof(uint))
+         abort();
+      offset = poly_heap_alloc_offs(heap, capacity * sizeof(uint), 16);
+   }
+   global uint *dst = (global uint *)(heap->base + offset);
+   if (size) {
+      index_buffer = poly_index_buffer(index_buffer, range, cmd[2], size);
+      range = poly_index_buffer_range_el(range, cmd[2]);
+   }
+   uint restart_index = size ? UINT32_MAX >> ((4 - size) * 8) : 0;
+   uint written = 0, lo = UINT32_MAX, hi = 0;
+   for (uint base = 0; cmd[1] && base < count;) {
+      uint end = count;
+      if (restart) {
+         for (uint i = base; i < count;) {
+            if (poly_load_index(index_buffer, range, i, size) == restart_index) {
+               end = i;
+               break;
+            }
+            i++;
+         }
+      }
+      uint n = pan_adjacency_vertex_count(topology, end - base);
+      if (n) {
+         if (written && (topology == MESA_PRIM_LINE_STRIP_ADJACENCY ||
+                         topology == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY))
+            dst[written++] = UINT32_MAX;
+         for (uint i = 0; i < n; i++) {
+            uint v = poly_load_index(index_buffer, range,
+                                     base + pan_adjacency_vertex(topology, i), size);
+            dst[written + i] = v;
+            lo = min(lo, v);
+            hi = max(hi, v);
+         }
+         written += n;
+      }
+      if (end == count)
+         break;
+      base = end + 1;
+   }
+   bounds->min = written ? lo : 1;
+   bounds->max = hi;
+   out->indexCount = written;
+   out->instanceCount = cmd[1];
+   out->firstIndex = offset / sizeof(uint);
+   out->vertexOffset = cmd[size ? 3 : 2];
+   out->firstInstance = cmd[size ? 4 : 3];
+}
+
 static void
 panlib_patch_draw(struct panlib_draw_info *draw)
 {

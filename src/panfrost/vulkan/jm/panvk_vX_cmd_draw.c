@@ -265,8 +265,7 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
 
    bool msaa = dyns->ms.rasterization_samples > 1;
    enum mesa_prim raster_prim = panvk_get_raster_prim(cmdbuf);
-   if ((raster_prim == MESA_PRIM_LINES ||
-        raster_prim == MESA_PRIM_LINE_STRIP) &&
+   if (u_reduced_prim(raster_prim) == MESA_PRIM_LINES &&
        rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM) {
       /* we need to disable MSAA when rendering bresenham lines.
        *
@@ -481,8 +480,7 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
 
    if (writes_point_size)
       draw->psiz = psiz_buf;
-   else if (raster_prim == MESA_PRIM_LINES ||
-            raster_prim == MESA_PRIM_LINE_STRIP)
+   else if (u_reduced_prim(raster_prim) == MESA_PRIM_LINES)
       draw->line_width = cmdbuf->vk.dynamic_graphics_state.rs.line.width;
    else
       draw->line_width = 1.0f;
@@ -1998,6 +1996,18 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    clear_dirty_after_draw(cmdbuf);
 }
 
+static enum mesa_prim
+without_adjacency(enum mesa_prim prim)
+{
+   switch (prim) {
+   case MESA_PRIM_LINES_ADJACENCY: return MESA_PRIM_LINES;
+   case MESA_PRIM_LINE_STRIP_ADJACENCY: return MESA_PRIM_LINE_STRIP;
+   case MESA_PRIM_TRIANGLES_ADJACENCY: return MESA_PRIM_TRIANGLES;
+   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY: return MESA_PRIM_TRIANGLE_STRIP;
+   default: UNREACHABLE("expected adjacency topology");
+   }
+}
+
 static void
 panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
                         struct panvk_draw_data *draw)
@@ -2051,7 +2061,36 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
    uint64_t index_min_max_res_ptr = 0;
    uint32_t job_before_indirect_helper = copy_desc_job_id;
-   if (draw->info.index.index_size) {
+   if (mesa_prim_has_adjacency(draw->info.prim)) {
+      struct pan_ptr cmd = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 8);
+      struct pan_ptr bounds = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, sizeof(struct libpan_draw_helper_index_min_max_result), 8);
+      if (!cmd.gpu || !bounds.gpu)
+         return;
+
+      unsigned size = draw->info.index.index_size;
+      const struct panlib_gather_adjacency_args args = {
+         .cmd = draw->info.indirect.buffer_dev_addr,
+         .out = cmd.gpu,
+         .heap = panvk_priv_mem_dev_addr(dev->poly_heap.state),
+         .index_buffer = draw->info.index.buffer_dev_addr,
+         .bounds = bounds.gpu,
+         .range = size ? MIN2(UINT32_MAX, draw->info.index.buffer_size / size) : 0,
+         .size = size,
+         .restart = size && draw->info.index.restart_enable,
+         .topology = draw->info.prim,
+      };
+      panlib_gather_adjacency_struct(
+         &precomp_ctx, panlib_1d_with_jm_deps(1, init_heap_job_id, copy_desc_job_id),
+         PANLIB_BARRIER_NONE, args);
+      job_before_indirect_helper = batch->vtc_jc.job_index;
+      index_min_max_res_ptr = bounds.gpu;
+      draw->info.indirect.buffer_dev_addr = cmd.gpu;
+      draw->info.index.buffer_dev_addr = dev->poly_heap.buffer->addr.dev;
+      draw->info.index.index_size = sizeof(uint32_t);
+      draw->info.prim = without_adjacency(draw->info.prim);
+   } else if (draw->info.index.index_size) {
       index_min_max_res_ptr =
          panvk_cmd_alloc_dev_mem(
             cmdbuf, desc,
@@ -2255,6 +2294,40 @@ padded_vertex_count(struct panvk_cmd_buffer *cmdbuf, uint32_t vertex_count,
    return pan_padded_vertex_count(vertex_count);
 }
 
+/* v7 has no adjacency draw modes. Keep the input vertex numbering for
+ * attribute fetch and shader draw parameters, and select the raster vertices.
+ */
+static bool
+lower_direct_adjacency(struct panvk_cmd_buffer *cmdbuf,
+                       struct panvk_draw_data *draw)
+{
+   enum mesa_prim prim = draw->info.prim;
+   uint32_t count = pan_adjacency_vertex_count(prim, draw->info.vertex.count);
+   if (!count)
+      return false;
+   draw->info.prim = without_adjacency(prim);
+   draw->info.vertex.count = count;
+   if (prim == MESA_PRIM_LINE_STRIP_ADJACENCY) {
+      draw->info.vertex.raw_offset++;
+      draw->vertex_range = count;
+      return true;
+   }
+
+   size_t bytes = (size_t)count * sizeof(uint32_t);
+   struct pan_ptr indices = panvk_cmd_alloc_dev_mem(cmdbuf, desc, bytes, 64);
+   if (!indices.gpu)
+      return false;
+
+   uint32_t *dst = indices.cpu;
+   for (uint32_t i = 0; i < count; i++)
+      dst[i] = pan_adjacency_vertex(prim, i);
+
+   draw->info.index.index_size = sizeof(uint32_t);
+   draw->info.index.buffer_dev_addr = indices.gpu;
+   draw->info.index.buffer_size = bytes;
+   return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
                         uint32_t instanceCount, uint32_t firstVertex,
@@ -2291,9 +2364,13 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
       .vertex_range = vertexCount,
    };
 
-   if (!cmdbuf->state.gfx.gs.shader)
+   if (!cmdbuf->state.gfx.gs.shader) {
+      if (mesa_prim_has_adjacency(draw.info.prim) &&
+          !lower_direct_adjacency(cmdbuf, &draw))
+         return;
       draw.padded_vertex_count =
-         padded_vertex_count(cmdbuf, vertexCount, instanceCount);
+         padded_vertex_count(cmdbuf, draw.vertex_range, instanceCount);
+   }
 
    panvk_cmd_draw(cmdbuf, &draw);
 }
