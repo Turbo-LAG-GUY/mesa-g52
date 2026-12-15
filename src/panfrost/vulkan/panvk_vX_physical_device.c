@@ -13,6 +13,8 @@
 
 #include "git_sha1.h"
 
+#include "util/u_debug.h"
+
 #include "vk_android.h"
 #include "vk_device.h"
 #include "vk_limits.h"
@@ -32,6 +34,14 @@
  * descriptor metadata  */
 #define RESERVED_UBO_COUNT                   6
 #define MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS (32 - RESERVED_UBO_COUNT)
+
+DEBUG_GET_ONCE_BOOL_OPTION(g52_geometry, "PANVK_G52_GEOMETRY", false)
+
+static bool
+panvk_geometry_shader_enabled(void)
+{
+   return PAN_ARCH == 7 && debug_get_option_g52_geometry();
+}
 
 void
 panvk_per_arch(get_physical_device_extensions)(
@@ -312,7 +322,7 @@ panvk_per_arch(get_physical_device_features)(
       .fullDrawIndexUint32 = true,
       .imageCubeArray = true,
       .independentBlend = true,
-      .geometryShader = false,
+      .geometryShader = panvk_geometry_shader_enabled(),
       .tessellationShader = false,
       .sampleRateShading = true,
       .dualSrcBlend = true,
@@ -833,6 +843,7 @@ panvk_per_arch(get_physical_device_properties)(
 {
    unsigned max_tib_size = pan_query_tib_size(device->model);
    const unsigned max_cbuf_format = 16; /* R32G32B32A32 */
+   bool geometry = panvk_geometry_shader_enabled();
 
    unsigned max_cbuf_atts = pan_get_max_cbufs(PAN_ARCH, max_tib_size);
    VkSampleCountFlags sample_counts =
@@ -951,12 +962,11 @@ panvk_per_arch(get_physical_device_properties)(
       .maxTessellationControlTotalOutputComponents = 0,
       .maxTessellationEvaluationInputComponents = 0,
       .maxTessellationEvaluationOutputComponents = 0,
-      /* Geometry shaders not supported. */
-      .maxGeometryShaderInvocations = 0,
-      .maxGeometryInputComponents = 0,
-      .maxGeometryOutputComponents = 0,
-      .maxGeometryOutputVertices = 0,
-      .maxGeometryTotalOutputComponents = 0,
+      .maxGeometryShaderInvocations = geometry ? 32 : 0,
+      .maxGeometryInputComponents = geometry ? 64 : 0,
+      .maxGeometryOutputComponents = geometry ? 64 : 0,
+      .maxGeometryOutputVertices = geometry ? 256 : 0,
+      .maxGeometryTotalOutputComponents = geometry ? 1024 : 0,
       /* 32 vec4 varyings. */
       .maxFragmentInputComponents = 128,
       /* 8 render targets. */

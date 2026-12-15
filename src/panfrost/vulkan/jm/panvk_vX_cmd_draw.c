@@ -23,7 +23,6 @@
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
 #include "panvk_image_view.h"
-#include "panvk_instance.h"
 #include "panvk_meta.h"
 #include "panvk_priv_bo.h"
 #include "panvk_shader.h"
@@ -1706,8 +1705,7 @@ panvk_draw_prepare_compute_job(struct panvk_cmd_buffer *cmdbuf,
 
 static VkResult
 panvk_draw_prepare_sw_vs_job(struct panvk_cmd_buffer *cmdbuf,
-                             struct panvk_draw_data *draw,
-                             uint64_t output_buffer, struct pan_ptr *job,
+                             struct panvk_draw_data *draw, struct pan_ptr *job,
                              uint64_t *push_addr)
 {
    *job = (struct pan_ptr){0};
@@ -1734,26 +1732,9 @@ panvk_draw_prepare_sw_vs_job(struct panvk_cmd_buffer *cmdbuf,
    if (result != VK_SUCCESS)
       return result;
 
-   struct pan_ptr params =
-      draw->gs.active ? draw->gs.vertex_params
-                      : panvk_cmd_alloc_dev_mem(
-                           cmdbuf, desc, sizeof(struct poly_vertex_params), 8);
-   if (!params.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-   struct poly_vertex_params *vp = params.cpu;
-   if (!draw->gs.active) {
-      poly_vertex_params_init(vp, sw->info.outputs_written,
-                              (uint32_t[]){1, 1, 1});
-      poly_vertex_params_set_draw(vp, draw->sw.vertex_count,
-                                  draw->sw.instance_count);
-      panvk_set_sw_index_buffer(vp, draw);
-      vp->output_buffer = output_buffer;
-   }
-
    int32_t first_vertex = cmdbuf->state.gfx.sysvals.vs.first_vertex;
    int32_t base_instance = cmdbuf->state.gfx.sysvals.vs.base_instance;
-   cmdbuf->state.gfx.sysvals.poly_vertex_params_addr = params.gpu;
+   cmdbuf->state.gfx.sysvals.poly_vertex_params_addr = draw->gs.vertex_params.gpu;
    cmdbuf->state.gfx.sysvals.attribute_rate_table_addr = rates_gpu;
    cmdbuf->state.gfx.sysvals.vs.first_vertex = draw->sw.first_vertex;
    cmdbuf->state.gfx.sysvals.vs.base_instance = draw->sw.base_instance;
@@ -2083,7 +2064,7 @@ panvk_add_gs_jobs(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
    struct pan_ptr sw_job = {0};
    uint64_t sw_push = 0;
    if (panvk_shader_sw_variant(cmdbuf->state.gfx.vs.shader)) {
-      result = panvk_draw_prepare_sw_vs_job(cmdbuf, draw, 0, &sw_job, &sw_push);
+      result = panvk_draw_prepare_sw_vs_job(cmdbuf, draw, &sw_job, &sw_push);
       if (result != VK_SUCCESS)
          return result;
       assert(sw_job.gpu);
@@ -2189,7 +2170,6 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       result = panvk_add_gs_jobs(cmdbuf, draw, 0, &vertex_dep);
       if (result != VK_SUCCESS)
          return;
-
    }
 
    if (draw->jobs.frag_copy_desc.gpu) {
