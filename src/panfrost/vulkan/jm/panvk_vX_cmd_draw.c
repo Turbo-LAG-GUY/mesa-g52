@@ -1480,6 +1480,9 @@ panvk_draw_prepare_gs_indirect_params(struct panvk_cmd_buffer *cmdbuf,
       draw->gs.geometry_params.gpu;
    draw->sw.vertex_count = draw->sw.instance_count = 1;
    draw->info = (struct panvk_draw_info){
+#if PAN_ARCH == 7
+      .draw_id = draw->info.draw_id,
+#endif
       .indirect.buffer_dev_addr = draw->gs.geometry_params.gpu +
                                   offsetof(struct poly_geometry_params, draw),
       .index.buffer_dev_addr = indices.gpu,
@@ -1647,6 +1650,9 @@ panvk_draw_prepare_gs_params(struct panvk_cmd_buffer *cmdbuf,
       draw->gs.geometry_params.gpu;
 
    draw->info = (struct panvk_draw_info){
+#if PAN_ARCH == 7
+      .draw_id = draw->info.draw_id,
+#endif
       .index.buffer_dev_addr = indices.gpu,
       .index.buffer_size = index_bytes,
       .index.index_size = index_size,
@@ -2675,6 +2681,24 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
    panvk_cmd_draw_indirect(cmdbuf, &draw);
 }
 
+static void
+panvk_cmd_draw_indirect_array(struct panvk_cmd_buffer *cmdbuf,
+                              const struct panvk_draw_info *info)
+{
+   for (uint32_t i = 0; i < info->indirect.draw_count; i++) {
+      struct panvk_draw_data draw = {.info = *info};
+
+      draw.info.indirect.buffer_dev_addr += (uint64_t)i * info->indirect.stride;
+      draw.info.indirect.draw_count = 1;
+#if PAN_ARCH == 7
+      draw.info.draw_id = i;
+#endif
+      panvk_cmd_draw_indirect(cmdbuf, &draw);
+      if (vk_command_buffer_has_error(&cmdbuf->vk))
+         return;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                                 VkDeviceSize offset, uint32_t drawCount,
@@ -2686,19 +2710,14 @@ panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    if (drawCount == 0)
       return;
 
-   /* We cannot support arbitrary draw count on JM */
-   assert(drawCount == 1);
-
-   struct panvk_draw_data draw = {
-      .info = {
-         .indirect.buffer_dev_addr = panvk_buffer_gpu_ptr(buffer, offset),
-         .indirect.draw_count = drawCount,
-         .indirect.stride = stride,
-         .prim = panvk_get_raster_prim(cmdbuf),
-      },
+   const struct panvk_draw_info info = {
+      .indirect.buffer_dev_addr = panvk_buffer_gpu_ptr(buffer, offset),
+      .indirect.draw_count = drawCount,
+      .indirect.stride = stride,
+      .prim = panvk_get_raster_prim(cmdbuf),
    };
 
-   panvk_cmd_draw_indirect(cmdbuf, &draw);
+   panvk_cmd_draw_indirect_array(cmdbuf, &info);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2718,20 +2737,15 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    if (drawCount == 0 || cmdbuf->state.gfx.ib.size == 0)
       return;
 
-   /* We cannot support arbitrary draw count on JM */
-   assert(drawCount == 1);
-
-   struct panvk_draw_data draw = {
-      .info = {
-         .index = panvk_draw_info_index(cmdbuf, 0),
-         .indirect.buffer_dev_addr = panvk_buffer_gpu_ptr(buffer, offset),
-         .indirect.draw_count = drawCount,
-         .indirect.stride = stride,
-         .prim = panvk_get_raster_prim(cmdbuf),
-      },
+   const struct panvk_draw_info info = {
+      .index = panvk_draw_info_index(cmdbuf, 0),
+      .indirect.buffer_dev_addr = panvk_buffer_gpu_ptr(buffer, offset),
+      .indirect.draw_count = drawCount,
+      .indirect.stride = stride,
+      .prim = panvk_get_raster_prim(cmdbuf),
    };
 
-   panvk_cmd_draw_indirect(cmdbuf, &draw);
+   panvk_cmd_draw_indirect_array(cmdbuf, &info);
 }
 
 VKAPI_ATTR void VKAPI_CALL

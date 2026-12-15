@@ -181,6 +181,9 @@ struct panvk_graphics_sysvals {
    int32_t layer_id;
    uint32_t provoking_last;
    uint32_t gs_writes_primitive_id;
+#if PAN_ARCH == 7
+   uint32_t draw_id;
+#endif
 
    aligned_u64 poly_vertex_params_addr;
    aligned_u64 poly_geometry_params_addr;

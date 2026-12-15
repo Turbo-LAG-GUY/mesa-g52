@@ -152,11 +152,11 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
       if (PAN_ARCH >= 10)
          return false;
 
-      /* TODO: We only implement single-draw direct and indirect draws, so this
-       * is sufficient. We'll revisit this when we get around to implementing
-       * multidraw. */
-      assert(b->shader->info.stage == MESA_SHADER_VERTEX || b->shader->info.stage == MESA_SHADER_COMPUTE);
+#if PAN_ARCH == 7
+      val = load_sysval(b, graphics, bit_size, draw_id);
+#else
       val = nir_imm_int(b, 0);
+#endif
       break;
 
    case nir_intrinsic_load_printf_buffer_address:
