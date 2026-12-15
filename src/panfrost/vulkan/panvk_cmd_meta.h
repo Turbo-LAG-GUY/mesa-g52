@@ -63,6 +63,14 @@ struct panvk_cmd_meta_graphics_save_ctx {
       uint64_t push_uniforms;
    } gs;
 
+#if PAN_ARCH == 7
+   struct {
+      const struct panvk_shader *shader;
+      struct panvk_shader_desc_state desc;
+   } tcs;
+   const struct panvk_shader *tes;
+#endif
+
    struct {
       const struct panvk_shader *shader;
       struct panvk_shader_desc_state desc;

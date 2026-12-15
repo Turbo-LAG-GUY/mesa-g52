@@ -266,6 +266,12 @@ shader_ssbo_table(nir_builder *b, unsigned set, unsigned binding,
       return PANVK_DESC_TABLE_VS_DYN_SSBOS;
    case MESA_SHADER_GEOMETRY:
       return PANVK_DESC_TABLE_GS_DYN_SSBOS;
+#if PAN_ARCH == 7
+   case MESA_SHADER_TESS_CTRL:
+      return PANVK_DESC_TABLE_TCS_DYN_SSBOS;
+   case MESA_SHADER_TESS_EVAL:
+      return PANVK_DESC_TABLE_TES_DYN_SSBOS;
+#endif
    case MESA_SHADER_FRAGMENT:
       return PANVK_DESC_TABLE_FS_DYN_SSBOS;
    default:

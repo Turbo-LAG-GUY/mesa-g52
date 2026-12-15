@@ -985,9 +985,18 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
 
    if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS)) {
-      set_gfx_sysval(cmdbuf, dirty_sysvals,
-                     desc.sets[PANVK_DESC_TABLE_VS_DYN_SSBOS],
-                     vs_desc_state->dyn_ssbos);
+#if PAN_ARCH == 7
+      if (cmdbuf->state.gfx.vs.shader->vk.stage == MESA_SHADER_TESS_EVAL) {
+         set_gfx_sysval(cmdbuf, dirty_sysvals,
+                        desc.sets[PANVK_DESC_TABLE_TES_DYN_SSBOS],
+                        vs_desc_state->dyn_ssbos);
+      } else
+#endif
+      {
+         set_gfx_sysval(cmdbuf, dirty_sysvals,
+                        desc.sets[PANVK_DESC_TABLE_VS_DYN_SSBOS],
+                        vs_desc_state->dyn_ssbos);
+      }
    }
 
    if (gs && (gfx_state_dirty(cmdbuf, DESC_STATE) ||

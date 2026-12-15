@@ -20,6 +20,9 @@ struct panvk_cmd_buffer;
 
 struct panvk_precomp_ctx {
    struct panvk_cmd_buffer *cmdbuf;
+#if PAN_ARCH == 7
+   uint64_t jm_indirect_grid;
+#endif
 };
 
 static inline struct panvk_precomp_ctx

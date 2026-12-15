@@ -36,6 +36,14 @@
 #define MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS (32 - RESERVED_UBO_COUNT)
 
 DEBUG_GET_ONCE_BOOL_OPTION(g52_geometry, "PANVK_G52_GEOMETRY", false)
+DEBUG_GET_ONCE_BOOL_OPTION(g52_tessellation, "PANVK_G52_TESSELLATION", false)
+
+static bool
+panvk_tessellation_shader_enabled(void)
+{
+   return PAN_ARCH == 7 && debug_get_option_g52_tessellation();
+}
+
 
 static bool
 panvk_geometry_shader_enabled(void)
@@ -323,7 +331,7 @@ panvk_per_arch(get_physical_device_features)(
       .imageCubeArray = true,
       .independentBlend = true,
       .geometryShader = panvk_geometry_shader_enabled(),
-      .tessellationShader = false,
+      .tessellationShader = panvk_tessellation_shader_enabled(),
       .sampleRateShading = true,
       .dualSrcBlend = true,
       .logicOp = true,
@@ -552,7 +560,7 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_extended_dynamic_state2 */
       .extendedDynamicState2 = true,
       .extendedDynamicState2LogicOp = true,
-      .extendedDynamicState2PatchControlPoints = false,
+      .extendedDynamicState2PatchControlPoints = panvk_tessellation_shader_enabled(),
 
       /* VK_EXT_extended_dynamic_state3 */
       .extendedDynamicState3TessellationDomainOrigin = false,
@@ -844,6 +852,7 @@ panvk_per_arch(get_physical_device_properties)(
    unsigned max_tib_size = pan_query_tib_size(device->model);
    const unsigned max_cbuf_format = 16; /* R32G32B32A32 */
    bool geometry = panvk_geometry_shader_enabled();
+   bool tessellation = panvk_tessellation_shader_enabled();
 
    unsigned max_cbuf_atts = pan_get_max_cbufs(PAN_ARCH, max_tib_size);
    VkSampleCountFlags sample_counts =
@@ -953,15 +962,14 @@ panvk_per_arch(get_physical_device_properties)(
       .maxVertexInputBindingStride = MESA_VK_MAX_VERTEX_BINDING_STRIDE,
       /* 32 vec4 varyings. */
       .maxVertexOutputComponents = 128,
-      /* Tesselation shaders not supported. */
-      .maxTessellationGenerationLevel = 0,
-      .maxTessellationPatchSize = 0,
-      .maxTessellationControlPerVertexInputComponents = 0,
-      .maxTessellationControlPerVertexOutputComponents = 0,
-      .maxTessellationControlPerPatchOutputComponents = 0,
-      .maxTessellationControlTotalOutputComponents = 0,
-      .maxTessellationEvaluationInputComponents = 0,
-      .maxTessellationEvaluationOutputComponents = 0,
+      .maxTessellationGenerationLevel = tessellation ? 64 : 0,
+      .maxTessellationPatchSize = tessellation ? 32 : 0,
+      .maxTessellationControlPerVertexInputComponents = tessellation ? 64 : 0,
+      .maxTessellationControlPerVertexOutputComponents = tessellation ? 64 : 0,
+      .maxTessellationControlPerPatchOutputComponents = tessellation ? 120 : 0,
+      .maxTessellationControlTotalOutputComponents = tessellation ? 2048 : 0,
+      .maxTessellationEvaluationInputComponents = tessellation ? 64 : 0,
+      .maxTessellationEvaluationOutputComponents = tessellation ? 64 : 0,
       .maxGeometryShaderInvocations = geometry ? 32 : 0,
       .maxGeometryInputComponents = geometry ? 64 : 0,
       .maxGeometryOutputComponents = geometry ? 64 : 0,

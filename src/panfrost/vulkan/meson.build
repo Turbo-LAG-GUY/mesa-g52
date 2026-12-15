@@ -146,6 +146,10 @@ foreach arch : [6, 7, 10, 11, 12, 13, 14]
   per_arch_files = common_per_arch_files
   inc_panvk_per_arch = []
 
+  if arch == 7
+    per_arch_files += [libpoly_shaders[1]]
+  endif
+
   if arch in bifrost_archs
     inc_panvk_per_arch += bifrost_inc_dir
     per_arch_files += bifrost_files

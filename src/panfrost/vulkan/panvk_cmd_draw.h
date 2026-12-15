@@ -185,6 +185,14 @@ struct panvk_cmd_graphics_state {
       uint64_t push_uniforms;
    } gs;
 
+#if PAN_ARCH == 7
+   struct {
+      const struct panvk_shader *shader;
+      struct panvk_shader_desc_state desc;
+   } tcs;
+   const struct panvk_shader *tes;
+#endif
+
    struct {
       enum mesa_prim prim;
       bool restart;

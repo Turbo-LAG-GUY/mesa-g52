@@ -80,7 +80,13 @@ enum panvk_desc_table_id {
    PANVK_DESC_TABLE_VS_DYN_SSBOS = MAX_SETS,
    PANVK_DESC_TABLE_FS_DYN_SSBOS = MAX_SETS + 1,
    PANVK_DESC_TABLE_GS_DYN_SSBOS = MAX_SETS + 2,
+#if PAN_ARCH == 7
+   PANVK_DESC_TABLE_TCS_DYN_SSBOS = PANVK_DESC_TABLE_GS_DYN_SSBOS + 1,
+   PANVK_DESC_TABLE_TES_DYN_SSBOS = PANVK_DESC_TABLE_TCS_DYN_SSBOS + 1,
+   PANVK_DESC_TABLE_GFX_COUNT = PANVK_DESC_TABLE_TES_DYN_SSBOS + 1,
+#else
    PANVK_DESC_TABLE_GFX_COUNT = PANVK_DESC_TABLE_GS_DYN_SSBOS + 1,
+#endif
 };
 
 struct panvk_sw_vs_attrib_rates {
@@ -187,6 +193,9 @@ struct panvk_graphics_sysvals {
 
    aligned_u64 poly_vertex_params_addr;
    aligned_u64 poly_geometry_params_addr;
+#if PAN_ARCH == 7
+   aligned_u64 poly_tess_params_addr;
+#endif
    aligned_u64 attribute_rate_table_addr;
 
    struct {
@@ -471,11 +480,27 @@ enum panvk_gs_variant {
    PANVK_GS_VARIANTS,
 };
 
+struct panvk_tess_info {
+   uint64_t tcs_per_vertex_outputs;
+   uint32_t tcs_output_stride;
+   uint8_t tcs_patch_constants;
+   uint8_t tcs_output_patch_size;
+   uint8_t spacing;
+   uint8_t primitive_mode;
+   bool ccw;
+   bool point_mode;
+};
+
 struct panvk_shader {
    struct vk_shader vk;
 
    struct panvk_shader_desc_info desc_info;
-   struct poly_gs_info gs_info;
+   union {
+      struct poly_gs_info gs_info;
+#if PAN_ARCH == 7
+      struct panvk_tess_info tess_info;
+#endif
+   };
 
    struct panvk_shader_variant variants[];
 };
@@ -483,7 +508,7 @@ struct panvk_shader {
 static inline unsigned
 panvk_shader_num_variants(mesa_shader_stage stage)
 {
-   if (stage == MESA_SHADER_VERTEX)
+   if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_EVAL)
       return PANVK_VS_VARIANTS;
 
    if (stage == MESA_SHADER_GEOMETRY)
@@ -509,7 +534,7 @@ panvk_shader_variant_name(const struct panvk_shader *shader,
    unsigned i = variant - shader->variants;
    assert(i < panvk_shader_num_variants(shader->vk.stage));
 
-   if (shader->vk.stage == MESA_SHADER_VERTEX) {
+   if (shader->vk.stage == MESA_SHADER_VERTEX || shader->vk.stage == MESA_SHADER_TESS_EVAL) {
       assert(i < ARRAY_SIZE(panvk_vs_shader_variant_name));
       return panvk_vs_shader_variant_name[i];
    }
@@ -544,7 +569,8 @@ panvk_shader_hw_variant(const struct panvk_shader *shader)
 static const struct panvk_shader_variant *
 panvk_shader_sw_variant(const struct panvk_shader *shader)
 {
-   if (!shader || shader->vk.stage != MESA_SHADER_VERTEX)
+   if (!shader || (shader->vk.stage != MESA_SHADER_VERTEX &&
+                   shader->vk.stage != MESA_SHADER_TESS_EVAL))
       return NULL;
 
    const struct panvk_shader_variant *variant =

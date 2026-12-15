@@ -355,10 +355,17 @@ main(int argc, const char **argv)
       unsigned fau_reserved =
          DIV_ROUND_UP(BIFROST_PRECOMPILED_KERNEL_ARGS_OFFSET + layout.size_B, 4);
 
+      /* The v7 tessellator needs the OpenCL pointer size when lowering
+       * dereferences created after inlining.
+       */
+      mesa_shader_stage stage =
+         target_arch == 7 ? MESA_SHADER_KERNEL : MESA_SHADER_COMPUTE;
       for (unsigned v = 0; v < nr_vars; ++v) {
          nir_shader *s = nir_precompiled_build_variant(
-            libfunc, MESA_SHADER_COMPUTE, v, get_compiler_options(target_arch),
+            libfunc, stage, v, get_compiler_options(target_arch),
             &opt, load_kernel_input);
+         if (stage == MESA_SHADER_KERNEL)
+            s->info.cs.ptr_size = nir->info.cs.ptr_size;
 
          blake3_hasher blake3_ctx;
          _mesa_blake3_init(&blake3_ctx);

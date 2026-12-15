@@ -176,6 +176,14 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
    save_ctx->gs.shader = cmdbuf->state.gfx.gs.shader;
    save_ctx->gs.desc = cmdbuf->state.gfx.gs.desc;
    save_ctx->gs.push_uniforms = cmdbuf->state.gfx.gs.push_uniforms;
+#if PAN_ARCH == 7
+   save_ctx->tcs.shader = cmdbuf->state.gfx.tcs.shader;
+   save_ctx->tcs.desc = cmdbuf->state.gfx.tcs.desc;
+   save_ctx->tes = cmdbuf->state.gfx.tes;
+   cmdbuf->state.gfx.tcs.shader = NULL;
+   cmdbuf->state.gfx.tcs.desc = (struct panvk_shader_desc_state){0};
+   cmdbuf->state.gfx.tes = NULL;
+#endif
    cmdbuf->state.gfx.gs.shader = NULL;
    cmdbuf->state.gfx.gs.desc = (struct panvk_shader_desc_state){0};
    cmdbuf->state.gfx.gs.push_uniforms = 0;
@@ -249,6 +257,11 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.gs.shader = save_ctx->gs.shader;
    cmdbuf->state.gfx.gs.desc = save_ctx->gs.desc;
    cmdbuf->state.gfx.gs.push_uniforms = save_ctx->gs.push_uniforms;
+#if PAN_ARCH == 7
+   cmdbuf->state.gfx.tcs.shader = save_ctx->tcs.shader;
+   cmdbuf->state.gfx.tcs.desc = save_ctx->tcs.desc;
+   cmdbuf->state.gfx.tes = save_ctx->tes;
+#endif
    cmdbuf->state.gfx.vs.shader = save_ctx->vs.shader;
    cmdbuf->state.gfx.vs.desc = save_ctx->vs.desc;
    cmdbuf->state.gfx.vb.bufs[0] = save_ctx->vb0;

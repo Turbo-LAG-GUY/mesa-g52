@@ -29,6 +29,9 @@
 #include "util/u_hexdump.h"
 #include "util/u_memory.h"
 #include "nir_builder.h"
+#if PAN_ARCH == 7
+#include "poly/cl/libpoly.h"
+#endif
 #include "nir_conversion_builder.h"
 #include "nir_deref.h"
 
@@ -1559,6 +1562,153 @@ panvk_nir_lower_vs_to_cs(nir_shader *nir, uint64_t *inputs_read_out,
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sw_vs_output_ids, nir_metadata_control_flow, NULL);
 }
 
+#if PAN_ARCH == 7
+static bool
+panvk_nir_preserve_tcs_workgroup_barriers(nir_builder *b,
+                                          nir_intrinsic_instr *intr,
+                                          void *unused)
+{
+   if (intr->intrinsic != nir_intrinsic_barrier ||
+       !(nir_intrinsic_memory_modes(intr) & nir_var_shader_out))
+      return false;
+
+   /* Bifrost subgroups are narrower than the maximum patch size. Adding
+    * global memory keeps the workgroup scope in poly_nir_lower_tcs.
+    */
+   nir_intrinsic_set_memory_modes(intr,
+      nir_intrinsic_memory_modes(intr) | nir_var_mem_global);
+   return true;
+}
+
+/* Poly encodes the patch number in the high bits of each tessellated
+ * index. Feed its indices explicitly to avoid allocating varyings across
+ * the sparse hardware index range.
+ */
+static bool
+panvk_nir_lower_tes_raster_index(nir_builder *b, nir_intrinsic_instr *intr,
+                                 void *unused)
+{
+   if (intr->intrinsic != nir_intrinsic_load_vertex_id)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *params = nir_load_tess_param_buffer_poly(b);
+   nir_def *index = nir_load_vertex_id(b);
+   nir_def_replace(&intr->def, poly_load_tes_index(b, params, index));
+   return true;
+}
+
+static bool
+panvk_nir_lower_tess_params(nir_builder *b, nir_intrinsic_instr *intr,
+                            void *unused)
+{
+   if (intr->intrinsic != nir_intrinsic_load_tess_param_buffer_poly)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, load_sysval(b, graphics, 64, poly_tess_params_addr));
+   return true;
+}
+
+static VkResult
+panvk_compile_tess_shader(struct panvk_device *dev,
+                           struct vk_shader_compile_info *info,
+                           const struct vk_graphics_pipeline_state *state,
+                           struct panvk_shader *shader,
+                           struct pan_compile_inputs *inputs,
+                           const uint32_t *noperspective_varyings)
+{
+   nir_shader *nir = info->nir;
+   panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
+                   info->robustness, state, &shader->desc_info, false);
+   nir_assign_io_var_locations(nir, nir_var_shader_in);
+   nir_assign_io_var_locations(nir, nir_var_shader_out);
+   panvk_lower_nir_io(nir, false);
+
+   if (info->stage == MESA_SHADER_TESS_CTRL) {
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      shader->tess_info = (struct panvk_tess_info){
+         .tcs_per_vertex_outputs = poly_tcs_per_vertex_outputs(nir),
+         .tcs_output_stride = poly_tcs_output_stride(nir),
+         .tcs_patch_constants = util_last_bit(nir->info.patch_outputs_written),
+         .tcs_output_patch_size = nir->info.tess.tcs_vertices_out,
+      };
+
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               panvk_nir_preserve_tcs_workgroup_barriers,
+               nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, poly_nir_lower_tcs, false);
+      NIR_PASS(_, nir, poly_nir_lower_sysvals);
+      panvk_nir_make_compute_shader(nir);
+      nir->info.workgroup_size[0] = shader->tess_info.tcs_output_patch_size;
+      NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_nir_lower_tess_params,
+               nir_metadata_control_flow, NULL);
+
+      struct panvk_shader_variant *variant = &shader->variants[0];
+      variant->own_bin = true;
+      return panvk_compile_nir(dev, nir, info->flags, inputs, state, NULL,
+                              &shader->desc_info, variant);
+   }
+
+   shader->tess_info = (struct panvk_tess_info){
+      .spacing = nir->info.tess.spacing,
+      .primitive_mode = nir->info.tess._primitive_mode,
+      .ccw = nir->info.tess.ccw,
+      .point_mode = nir->info.tess.point_mode,
+   };
+
+   const bool software = info->next_stage_mask & VK_SHADER_STAGE_GEOMETRY_BIT;
+   if (software)
+      nir->info.next_stage = MESA_SHADER_GEOMETRY;
+
+   const enum panvk_vs_variant slot =
+      software ? PANVK_VS_VARIANT_SW : PANVK_VS_VARIANT_HW;
+   struct panvk_shader_variant *variant = &shader->variants[slot];
+   struct pan_varying_layout varying_layout;
+
+   if (!software) {
+      nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+      nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
+                       .src_type = nir_type_uint32,
+                       .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+                       .io_semantics.num_slots = 1);
+      nir->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
+   }
+
+   NIR_PASS(_, nir, poly_nir_lower_tes, !software);
+   const uint64_t outputs = nir->info.outputs_written;
+   if (software) {
+      NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
+      NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);
+      panvk_nir_make_compute_shader(nir);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sw_vs_output_ids,
+               nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
+   } else {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               panvk_nir_lower_tes_raster_index, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_lower_default_point_size);
+      NIR_PASS(_, nir, nir_recompute_io_bases, nir_var_shader_out);
+      NIR_PASS(_, nir, pan_nir_lower_vertex_id);
+      pan_varying_collect_formats(&varying_layout, nir, PAN_ARCH);
+      pan_build_varying_layout_compact(&varying_layout, nir, PAN_ARCH);
+      inputs->varying_layout = &varying_layout;
+   }
+   NIR_PASS(_, nir, poly_nir_lower_sysvals);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_nir_lower_tess_params,
+            nir_metadata_control_flow, NULL);
+   variant->own_bin = true;
+   VkResult result = panvk_compile_nir(dev, nir, info->flags, inputs, state,
+                                       noperspective_varyings,
+                                       &shader->desc_info, variant);
+   if (software)
+      variant->info.outputs_written = outputs;
+   variant->info.attribute_count = shader->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG];
+   return result;
+}
+#endif
+
 static VkResult
 panvk_compile_shader(struct panvk_device *dev,
                      struct vk_shader_compile_info *info,
@@ -1603,7 +1753,7 @@ panvk_compile_shader(struct panvk_device *dev,
                       state, &shader->desc_info, false);
 
       enum panvk_vs_variant last_variant = PANVK_VS_VARIANT_HW;
-      if (info->next_stage_mask & VK_SHADER_STAGE_GEOMETRY_BIT) {
+      if (info->next_stage_mask & (VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) {
          last_variant = PANVK_VS_VARIANT_SW;
       }
 
@@ -1705,6 +1855,16 @@ panvk_compile_shader(struct panvk_device *dev,
    }
 
 #if PAN_ARCH == 7
+   case MESA_SHADER_TESS_CTRL:
+   case MESA_SHADER_TESS_EVAL:
+      result = panvk_compile_tess_shader(dev, info, state, shader, &inputs,
+                                          noperspective_varyings);
+      if (result != VK_SUCCESS) {
+         panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+         return result;
+      }
+      break;
+
    case MESA_SHADER_GEOMETRY: {
       nir_shader *main = info->nir;
       panvk_lower_nir(dev, main, info->set_layout_count, info->set_layouts,
@@ -1955,6 +2115,13 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
    /* Vulkan runtime passes us shaders in stage order */
    for (i = 0; i < shader_count; i++) {
+#if PAN_ARCH == 7
+      /* Poly passes the TES patch ID to the following geometry shader. */
+      if (i > 0 && infos[i].stage == MESA_SHADER_GEOMETRY &&
+          infos[i - 1].stage == MESA_SHADER_TESS_EVAL)
+         infos[i].nir->info.prev_stage = MESA_SHADER_TESS_EVAL;
+#endif
+
       const uint32_t *noperspective_varyings_ptr =
          use_static_noperspective ? &noperspective_varyings : NULL;
 
@@ -2228,6 +2395,10 @@ panvk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
 
    if (stage == MESA_SHADER_GEOMETRY)
       blob_copy_bytes(blob, &shader->gs_info, sizeof(shader->gs_info));
+#if PAN_ARCH == 7
+   else if (stage == MESA_SHADER_TESS_CTRL || stage == MESA_SHADER_TESS_EVAL)
+      blob_copy_bytes(blob, &shader->tess_info, sizeof(shader->tess_info));
+#endif
 
    panvk_shader_foreach_variant(shader, variant) {
       result = panvk_deserialize_shader_variant(vk_dev, blob, pAllocator,
@@ -2341,6 +2512,11 @@ panvk_shader_serialize(struct vk_device *vk_dev,
 
    if (vk_shader->stage == MESA_SHADER_GEOMETRY)
       blob_write_bytes(blob, &shader->gs_info, sizeof(shader->gs_info));
+#if PAN_ARCH == 7
+   else if (vk_shader->stage == MESA_SHADER_TESS_CTRL ||
+            vk_shader->stage == MESA_SHADER_TESS_EVAL)
+      blob_write_bytes(blob, &shader->tess_info, sizeof(shader->tess_info));
+#endif
 
    panvk_shader_foreach_variant(shader, variant) {
       panvk_shader_serialize_variant(vk_dev, variant, blob);
@@ -2782,6 +2958,14 @@ panvk_cmd_bind_shader(struct panvk_cmd_buffer *cmd, const mesa_shader_stage stag
          gfx_state_set_dirty(cmd, FS_PUSH_UNIFORMS);
       }
       break;
+#if PAN_ARCH == 7
+   case MESA_SHADER_TESS_CTRL:
+      cmd->state.gfx.tcs.shader = shader;
+      break;
+   case MESA_SHADER_TESS_EVAL:
+      cmd->state.gfx.tes = shader;
+      break;
+#endif
    case MESA_SHADER_GEOMETRY:
       if (cmd->state.gfx.gs.shader != shader) {
          cmd->state.gfx.gs.shader = shader;

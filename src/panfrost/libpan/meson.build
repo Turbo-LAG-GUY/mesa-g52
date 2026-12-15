@@ -12,12 +12,16 @@ libpan_shader_files = files(
 idep_libpan_per_arch = {}
 
 foreach ver : ['6', '7', '9', '10', '11', '12', '13', '14']
+  shader_files = libpan_shader_files
+  if ver == '7'
+    shader_files += files('tessellator.cl')
+  endif
   libpan_spv = custom_target(
-    input : libpan_shader_files,
+    input : shader_files,
     output : 'libpan_v' + ver + '.spv',
     command : [
         prog_mesa_clc, '-o', '@OUTPUT@',  '--depfile', '@DEPFILE@',
-        libpan_shader_files, '--',
+        shader_files, '--',
         '-DPAN_ARCH=@0@'.format(ver),
         '-I' + join_paths(meson.project_source_root(), 'include'),
         '-I' + join_paths(meson.project_source_root(), 'src/compiler/libcl'),

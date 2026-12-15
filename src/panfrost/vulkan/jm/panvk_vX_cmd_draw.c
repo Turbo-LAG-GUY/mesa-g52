@@ -26,6 +26,9 @@
 #include "panvk_meta.h"
 #include "panvk_priv_bo.h"
 #include "panvk_shader.h"
+#if PAN_ARCH == 7
+#include "poly/tessellator.h"
+#endif
 
 #include "draw_helper.h"
 #include "pan_desc.h"
@@ -56,6 +59,9 @@ struct panvk_draw_data {
       uint64_t rsd;
       uint64_t varyings;
    } fs;
+#if PAN_ARCH == 7
+   uint16_t tess_dep;
+#endif
    uint64_t varying_bufs;
    uint64_t position;
    union {
@@ -170,6 +176,17 @@ ds_test_always_passes(struct panvk_cmd_buffer *cmdbuf)
    return true;
 }
 
+static enum mesa_prim
+panvk_draw_raster_prim(const struct panvk_cmd_buffer *cmdbuf,
+                       const struct panvk_draw_data *draw)
+{
+#if PAN_ARCH == 7
+   if (cmdbuf->state.gfx.tes && !cmdbuf->state.gfx.gs.shader)
+      return draw->info.prim;
+#endif
+   return panvk_get_raster_prim(cmdbuf);
+}
+
 static inline enum mali_func
 translate_compare_func(VkCompareOp comp)
 {
@@ -268,7 +285,7 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
    bool writes_s = writes_stencil(cmdbuf);
 
    bool msaa = dyns->ms.rasterization_samples > 1;
-   enum mesa_prim raster_prim = panvk_get_raster_prim(cmdbuf);
+   enum mesa_prim raster_prim = panvk_draw_raster_prim(cmdbuf, draw);
    if (u_reduced_prim(raster_prim) == MESA_PRIM_LINES &&
        rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM) {
       /* we need to disable MSAA when rendering bresenham lines.
@@ -441,7 +458,7 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    struct mali_attribute_buffer_packed *buf_descs = bufs.cpu;
-   enum mesa_prim raster_prim = panvk_get_raster_prim(cmdbuf);
+   enum mesa_prim raster_prim = panvk_draw_raster_prim(cmdbuf, draw);
    bool writes_point_size =
       vs->info.vs.writes_point_size &&
       raster_prim == MESA_PRIM_POINTS;
@@ -627,10 +644,9 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
    const struct vk_vertex_input_state *vi = dyns->vi;
    unsigned num_imgs = vs->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG];
    unsigned num_vbs = util_last_bit(vi->bindings_valid);
-   unsigned num_vs_attribs =
-      num_imgs ? MAX_VS_ATTRIBS
-               : MAX2(util_last_bit(vi->attributes_valid),
-                      vs_variant->info.attribute_count);
+   unsigned num_vs_attribs = vs->vk.stage == MESA_SHADER_TESS_EVAL ? 0 :
+      num_imgs ? MAX_VS_ATTRIBS :
+      MAX2(util_last_bit(vi->attributes_valid), vs_variant->info.attribute_count);
    unsigned attrib_count = num_vs_attribs + num_imgs;
 
    unsigned attrib_buf_count = (num_vbs + num_imgs) * 2;
@@ -655,7 +671,7 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
          cmdbuf, desc,
          num_vs_attribs * sizeof(struct libpan_draw_helper_attrib_info), 8);
 
-      if (!bufs_infos_storage.gpu ||
+      if ((num_vbs && !bufs_infos_storage.gpu) ||
           (num_vs_attribs && !attribs_infos_storage.gpu))
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
@@ -703,7 +719,7 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
 
    if (num_imgs) {
       cmdbuf->state.gfx.vs.desc.img_attrib_table =
-         attribs.gpu + (MAX_VS_ATTRIBS * pan_size(ATTRIBUTE));
+         attribs.gpu + (num_vs_attribs * pan_size(ATTRIBUTE));
       cmdbuf->state.gfx.vs.desc.tables[PANVK_BIFROST_DESC_TABLE_IMG] =
          bufs.gpu + (num_vbs * pan_size(ATTRIBUTE_BUFFER) * 2);
    }
@@ -735,9 +751,12 @@ panvk_draw_prepare_sw_attribs(struct panvk_cmd_buffer *cmdbuf,
       &cmdbuf->vk.dynamic_graphics_state;
    const struct vk_vertex_input_state *vi = dyns->vi;
    unsigned num_vbs = util_last_bit(vi->bindings_valid);
-   unsigned attrib_buf_count = 2 * num_vbs + 1;
-   unsigned attrib_count =
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+   unsigned num_imgs = gfx->vs.shader->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG];
+   unsigned attrib_buf_count = 2 * (num_vbs + num_imgs) + 1;
+   unsigned num_vs_attribs = num_imgs ? MAX_VS_ATTRIBS :
       MAX2(util_last_bit(vi->attributes_valid), sw->info.attribute_count);
+   unsigned attrib_count = num_vs_attribs + num_imgs;
 
    struct pan_ptr bufs = panvk_cmd_alloc_desc_array(
       cmdbuf, attrib_buf_count, ATTRIBUTE_BUFFER);
@@ -778,7 +797,7 @@ panvk_draw_prepare_sw_attribs(struct panvk_cmd_buffer *cmdbuf,
 
    struct mali_attribute_packed *attrib_descs = attribs.cpu;
    struct panvk_sw_vs_attrib_rates *rate_table = rates.cpu;
-   for (unsigned i = 0; i < attrib_count; i++) {
+   for (unsigned i = 0; i < num_vs_attribs; i++) {
       if (vi->attributes_valid & BITFIELD_BIT(i)) {
          const struct vk_vertex_attribute_state *attrib_info =
             &vi->attributes[i];
@@ -808,6 +827,13 @@ panvk_draw_prepare_sw_attribs(struct panvk_cmd_buffer *cmdbuf,
          pan_pack(&attrib_descs[i], ATTRIBUTE, cfg)
             cfg.format = MALI_PACK_FMT(CONSTANT, 0000, L);
       }
+   }
+
+   if (num_imgs) {
+      gfx->vs.desc.img_attrib_table =
+         attribs.gpu + num_vs_attribs * pan_size(ATTRIBUTE);
+      gfx->vs.desc.tables[PANVK_BIFROST_DESC_TABLE_IMG] =
+         bufs.gpu + num_vbs * 2 * pan_size(ATTRIBUTE_BUFFER);
    }
 
    *attrib_bufs_gpu = bufs.gpu;
@@ -1000,7 +1026,7 @@ panvk_emit_tiler_primitive(struct panvk_cmd_buffer *cmdbuf,
    const struct vk_rasterization_state *rs = &dyns->rs;
    bool writes_point_size =
       vs->info.vs.writes_point_size &&
-      panvk_get_raster_prim(cmdbuf) == MESA_PRIM_POINTS;
+      panvk_draw_raster_prim(cmdbuf, draw) == MESA_PRIM_POINTS;
    bool secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
    bool fs_reads_primitive_id = fs ? fs->info.fs.reads_primitive_id : false;
 
@@ -1381,12 +1407,17 @@ panvk_draw_prepare_gs_indirect_params(struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
    const struct poly_gs_info *info = &gs->gs_info;
    const struct panvk_shader_variant *sw = panvk_shader_sw_variant(vs);
-   if (vs->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG] ||
+   if ((vs->vk.stage != MESA_SHADER_TESS_EVAL &&
+        vs->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG]) ||
        !info->max_indices)
       return VK_SUCCESS;
 
    uint64_t outputs = sw ? sw->info.outputs_written : 0;
    enum mesa_prim prim = panvk_get_client_prim(cmdbuf);
+#if PAN_ARCH == 7
+   if (draw->tess_dep)
+      prim = draw->info.prim;
+#endif
    unsigned size = draw->info.index.index_size;
    bool restart = size && draw->info.index.restart_enable;
    uint64_t cmd = draw->info.indirect.buffer_dev_addr;
@@ -1506,7 +1537,8 @@ panvk_draw_prepare_gs_params(struct panvk_cmd_buffer *cmdbuf,
    const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
    const struct poly_gs_info *info = &gs->gs_info;
    const struct panvk_shader_variant *sw = panvk_shader_sw_variant(vs);
-   if (vs->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG])
+   if (vs->vk.stage != MESA_SHADER_TESS_EVAL &&
+       vs->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG])
       return VK_SUCCESS;
    /* An empty VS has no executable and writes no inputs for the GS. */
    uint64_t vs_outputs = sw ? sw->info.outputs_written : 0;
@@ -1682,12 +1714,13 @@ panvk_draw_prepare_compute_job(struct panvk_cmd_buffer *cmdbuf,
    if (!job_ptr.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
+   uint32_t local_x = shader->cs.local_size.x;
    pan_pack_work_groups_compute(
       pan_section_ptr(job_ptr.cpu, COMPUTE_JOB, INVOCATION),
-      count_x, count_y, 1, 1, 1, 1, false, false);
+      count_x, count_y, 1, local_x, 1, 1, false, false);
 
    pan_section_pack(job_ptr.cpu, COMPUTE_JOB, PARAMETERS, cfg) {
-      cfg.job_task_split = util_logbase2_ceil(1 + 1) +
+      cfg.job_task_split = util_logbase2_ceil(local_x + 1) +
                            util_logbase2_ceil(1 + 1) +
                            util_logbase2_ceil(1 + 1);
    }
@@ -1732,11 +1765,16 @@ panvk_draw_prepare_sw_vs_job(struct panvk_cmd_buffer *cmdbuf,
       panvk_shader_sw_variant(cmdbuf->state.gfx.vs.shader);
    assert(sw);
 
-   uint64_t attrib_bufs_gpu, attribs_gpu, rates_gpu;
-   VkResult result = panvk_draw_prepare_sw_attribs(
-      cmdbuf, draw, sw, &attrib_bufs_gpu, &attribs_gpu, &rates_gpu);
-   if (result != VK_SUCCESS)
-      return result;
+   uint64_t attrib_bufs_gpu = draw->vs.attribute_bufs;
+   uint64_t attribs_gpu = draw->vs.attributes;
+   uint64_t rates_gpu = 0;
+   VkResult result;
+   if (cmdbuf->state.gfx.vs.shader->vk.stage != MESA_SHADER_TESS_EVAL) {
+      result = panvk_draw_prepare_sw_attribs(
+         cmdbuf, draw, sw, &attrib_bufs_gpu, &attribs_gpu, &rates_gpu);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    int32_t first_vertex = cmdbuf->state.gfx.sysvals.vs.first_vertex;
    int32_t base_instance = cmdbuf->state.gfx.sysvals.vs.base_instance;
@@ -1791,7 +1829,8 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
    }
 
-   if (fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, GS)) {
+   if (fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, GS) ||
+       gfx_state_dirty(cmdbuf, VS)) {
       result = panvk_cmd_prepare_draw_link_shaders(cmdbuf);
       if (result != VK_SUCCESS)
          return result;
@@ -2267,7 +2306,11 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    /* GS setup checks the remaining heap space before allocating. Give it
     * exclusive use so an earlier indirect helper cannot allocate afterwards.
     */
-   if (cmdbuf->state.gfx.gs.shader && cmdbuf->state.uses_poly_heap) {
+   if (cmdbuf->state.gfx.gs.shader && cmdbuf->state.uses_poly_heap
+#if PAN_ARCH == 7
+       && !draw->tess_dep
+#endif
+   ) {
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       panvk_per_arch(cmd_open_batch)(cmdbuf);
       cmdbuf->state.uses_poly_heap = false;
@@ -2288,6 +2331,10 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
       return;
 
    unsigned copy_desc_job_id = panvk_add_vertex_desc_copy_jobs(batch, draw);
+#if PAN_ARCH == 7
+   if (draw->tess_dep)
+      init_heap_job_id = draw->tess_dep;
+#endif
 
    if (draw->jobs.frag_copy_desc.gpu) {
       /* We don't need to add frag_copy_desc as a dependency because the
@@ -2512,7 +2559,11 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
     * the same time, because of how TLS works on Mali, we should not split too
     * much as this will cause the TLS budget to go crazy.
     */
-   if (draw->gs.active || batch->vtc_jc.job_index > (5 * 1024)) {
+   if (draw->gs.active || batch->vtc_jc.job_index > (5 * 1024)
+#if PAN_ARCH == 7
+       || draw->tess_dep
+#endif
+   ) {
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
       cmdbuf->state.uses_poly_heap = false;
@@ -2520,6 +2571,291 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
 
    clear_dirty_after_draw(cmdbuf);
 }
+
+#if PAN_ARCH == 7
+static VkResult
+panvk_tess_copy_descs(struct panvk_cmd_buffer *cmdbuf,
+                      const struct panvk_shader *shader,
+                      const struct panvk_shader_desc_state *desc,
+                      unsigned attrib_buf_offset, unsigned *dep)
+{
+   struct pan_ptr copy;
+   VkResult result = panvk_per_arch(meta_get_copy_desc_job)(
+      cmdbuf, &shader->desc_info, &cmdbuf->state.gfx.desc_state,
+      desc, attrib_buf_offset, &copy);
+   if (result != VK_SUCCESS)
+      return result;
+   if (copy.gpu) {
+      struct panvk_batch *batch = cmdbuf->cur_batch;
+      util_dynarray_append(&batch->jobs, copy.cpu);
+      *dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE,
+                            false, false, 0, *dep, &copy, false);
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
+panvk_tess_prepare_tables(struct panvk_cmd_buffer *cmdbuf,
+                          const struct panvk_shader *shader,
+                          struct panvk_shader_desc_state *desc,
+                          bool separate_images, unsigned *dep)
+{
+   struct panvk_descriptor_state *state = &cmdbuf->state.gfx.desc_state;
+   VkResult result = panvk_per_arch(cmd_prepare_shader_desc_tables)(
+      cmdbuf, state, &shader->desc_info, separate_images, desc);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = panvk_per_arch(cmd_prepare_dyn_ssbos)(
+      cmdbuf, state, &shader->desc_info, desc);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return separate_images ? panvk_tess_copy_descs(cmdbuf, shader, desc, 0, dep)
+                          : VK_SUCCESS;
+}
+
+static unsigned
+panvk_tess_patch_compute(struct panvk_cmd_buffer *cmdbuf, struct pan_ptr job,
+                          uint64_t grid, uint32_t local_size, unsigned dep)
+{
+   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   const struct panlib_tess_patch_compute_args args = {
+      .job = job.gpu,
+      .grid = grid,
+      .local_size = local_size,
+   };
+   panlib_tess_patch_compute_struct(
+      &ctx, panlib_1d_with_jm_deps(1, 0, dep),
+      PANLIB_BARRIER_JM_SUPPRESS_PREFETCH, args);
+
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   return pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE,
+                        false, true, 0, batch->vtc_jc.job_index, &job, false);
+}
+
+static unsigned
+panvk_tess_dispatch_kernel(struct panvk_cmd_buffer *cmdbuf,
+                           enum tess_primitive_mode primitive,
+                           enum poly_tess_mode mode, uint64_t params,
+                           uint64_t grid, unsigned dep)
+{
+   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   struct panlib_precomp_grid dummy = panlib_1d_with_jm_deps(1, 0, dep);
+   ctx.jm_indirect_grid = grid;
+   switch (primitive) {
+   case TESS_PRIMITIVE_ISOLINES:
+      panlib_tess_isoline_struct(&ctx, dummy, PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+                                 ((struct panlib_tess_isoline_args){.params = params}), mode);
+      break;
+   case TESS_PRIMITIVE_TRIANGLES:
+      panlib_tess_tri_struct(&ctx, dummy, PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+                             ((struct panlib_tess_tri_args){.params = params}), mode);
+      break;
+   case TESS_PRIMITIVE_QUADS:
+      panlib_tess_quad_struct(&ctx, dummy, PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+                              ((struct panlib_tess_quad_args){.params = params}), mode);
+      break;
+   default:
+      UNREACHABLE("unspecified tessellation primitive");
+   }
+   return batch->vtc_jc.job_index;
+}
+
+static VkResult
+panvk_tess_prepare_frontend(struct panvk_cmd_buffer *cmdbuf,
+                            struct panvk_draw_data *draw, struct panvk_draw_data *rast)
+{
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct panvk_tess_info *tcs_info = &gfx->tcs.shader->tess_info;
+   const struct panvk_tess_info *tes_info = &gfx->tes->tess_info;
+   const struct panvk_shader_variant *sw = panvk_shader_sw_variant(gfx->vs.shader);
+   const struct panvk_shader_variant *tcs = panvk_shader_only_variant(gfx->tcs.shader);
+   const struct vk_tessellation_state *ts = &cmdbuf->vk.dynamic_graphics_state.ts;
+   uint64_t cmd = draw->info.indirect.buffer_dev_addr;
+   if (!cmd) {
+      uint32_t words[5] = {draw->sw.vertex_count, draw->sw.instance_count};
+      if (draw->info.index.index_size) {
+         words[2] = draw->sw.first_index;
+         words[3] = draw->sw.first_vertex;
+         words[4] = draw->sw.base_instance;
+      } else {
+         words[2] = draw->sw.first_vertex;
+         words[3] = draw->sw.base_instance;
+      }
+      cmd = panvk_cmd_upload_dev_mem(cmdbuf, desc, words, sizeof(words), 8).gpu;
+   }
+
+   struct pan_ptr grids = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, 6 * sizeof(uint32_t), 8);
+   struct pan_ptr vp = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(struct poly_vertex_params), 8);
+   struct pan_ptr out = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 8);
+   bool isolines = tes_info->primitive_mode == TESS_PRIMITIVE_ISOLINES;
+   struct poly_tess_params params = {
+      .heap = panvk_priv_mem_dev_addr(dev->poly_heap.state),
+      .out_draws = out.gpu,
+      .tcs_per_vertex_outputs = tcs_info->tcs_per_vertex_outputs,
+      .input_patch_size = ts->patch_control_points,
+      .output_patch_size = tcs_info->tcs_output_patch_size,
+      .tcs_patch_constants = tcs_info->tcs_patch_constants,
+      .tcs_stride_el = tcs_info->tcs_output_stride / sizeof(uint32_t),
+      .partitioning = tes_info->spacing == TESS_SPACING_EQUAL ?
+         POLY_TESS_PARTITIONING_INTEGER : tes_info->spacing == TESS_SPACING_FRACTIONAL_ODD ?
+         POLY_TESS_PARTITIONING_FRACTIONAL_ODD : POLY_TESS_PARTITIONING_FRACTIONAL_EVEN,
+      .points_mode = tes_info->point_mode,
+      .isolines = isolines,
+      .ccw = !isolines && !tes_info->point_mode &&
+         (tes_info->ccw ^ (ts->domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT)),
+   };
+   struct pan_ptr tess = panvk_cmd_upload_dev_mem(
+      cmdbuf, desc, &params, sizeof(params), 8);
+   if (!cmd || !grids.gpu || !vp.gpu || !out.gpu || !tess.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   /* All tessellation passes and the raster draw share one heap batch. */
+   if (cmdbuf->cur_batch->vtc_jc.job_index) {
+      panvk_per_arch(cmd_close_batch)(cmdbuf);
+      panvk_per_arch(cmd_open_batch)(cmdbuf);
+      cmdbuf->state.uses_poly_heap = false;
+   }
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   VkResult result = panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, true);
+   if (result != VK_SUCCESS)
+      return result;
+   unsigned heap_dep;
+   result = panvk_per_arch(cmd_init_poly_heap)(cmdbuf, &heap_dep);
+   if (result != VK_SUCCESS)
+      return result;
+
+   uint32_t mask = gfx->vs.shader->desc_info.used_set_mask |
+                   gfx->tcs.shader->desc_info.used_set_mask |
+                   gfx->tes->desc_info.used_set_mask;
+   result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, &gfx->desc_state, mask);
+   if (result != VK_SUCCESS)
+      return result;
+   for (unsigned i = 0; i < MAX_SETS; ++i) {
+      if (mask & BITFIELD_BIT(i))
+         gfx->sysvals.desc.sets[i] = gfx->desc_state.sets[i]->descs.dev;
+   }
+
+   gfx->sysvals.poly_tess_params_addr = tess.gpu;
+   gfx->sysvals.draw_id = draw->info.draw_id;
+   draw->tls = batch->tls.gpu;
+   unsigned desc_dep = 0;
+   result = panvk_tess_prepare_tables(cmdbuf, gfx->tcs.shader, &gfx->tcs.desc,
+                                      true, &desc_dep);
+   if (result != VK_SUCCESS)
+      return result;
+   gfx->sysvals.desc.sets[PANVK_DESC_TABLE_TCS_DYN_SSBOS] = gfx->tcs.desc.dyn_ssbos;
+
+   struct pan_ptr vs_job = {0}, tcs_job;
+   uint64_t vs_push = 0;
+   if (sw) {
+      result = panvk_tess_prepare_tables(cmdbuf, gfx->vs.shader, &gfx->vs.desc,
+                                         false, &desc_dep);
+      if (result != VK_SUCCESS)
+         return result;
+      gfx->sysvals.desc.sets[PANVK_DESC_TABLE_VS_DYN_SSBOS] = gfx->vs.desc.dyn_ssbos;
+      draw->gs.vertex_params = vp;
+      draw->sw.vertex_count = draw->sw.instance_count = 1;
+      result = panvk_draw_prepare_sw_vs_job(cmdbuf, draw, &vs_job, &vs_push);
+      if (result != VK_SUCCESS)
+         return result;
+      const struct vk_vertex_input_state *vi = cmdbuf->vk.dynamic_graphics_state.vi;
+      result = panvk_tess_copy_descs(cmdbuf, gfx->vs.shader, &gfx->vs.desc,
+                                     util_last_bit(vi->bindings_valid) * 2, &desc_dep);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   gfx->sysvals.poly_vertex_params_addr = vp.gpu;
+   struct pan_ptr tcs_push;
+   result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(cmdbuf, tcs, &tcs_push, 1);
+   if (result != VK_SUCCESS)
+      return result;
+   result = panvk_draw_prepare_compute_job(
+      cmdbuf, tcs, &gfx->tcs.desc, 1, 1, gfx->tcs.desc.img_attrib_table,
+      gfx->tcs.desc.tables[PANVK_BIFROST_DESC_TABLE_IMG], tcs_push.gpu,
+      batch->tls.gpu, &tcs_job);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   uint32_t index_size = draw->info.index.index_size;
+   struct panlib_tess_setup_args setup = {
+      .cmd = cmd, .p = tess.gpu, .vp = vp.gpu, .grids = grids.gpu,
+      .source_indices = draw->info.index.buffer_dev_addr,
+      .index_range = index_size ? MIN2(UINT32_MAX, draw->info.index.buffer_size / index_size) : 0,
+      .index_size = index_size,
+      .vertex_outputs = sw ? sw->info.outputs_written : 0,
+   };
+   if (sw && shader_uses_sysval(sw, graphics, vs.first_vertex))
+      setup.first_vertex = vs_push + shader_remapped_sysval_offset(
+         sw, sysval_offset(graphics, vs.first_vertex));
+   if (sw && shader_uses_sysval(sw, graphics, vs.base_instance))
+      setup.base_instance = vs_push + shader_remapped_sysval_offset(
+         sw, sysval_offset(graphics, vs.base_instance));
+
+   panlib_tess_setup_struct(&ctx, panlib_1d_with_jm_deps(1, heap_dep, desc_dep),
+                            PANLIB_BARRIER_NONE, setup);
+   unsigned dep = batch->vtc_jc.job_index;
+   if (vs_job.gpu)
+      dep = panvk_tess_patch_compute(cmdbuf, vs_job, grids.gpu, 1, dep);
+   dep = panvk_tess_patch_compute(cmdbuf, tcs_job, grids.gpu + 8,
+                                  tcs->cs.local_size.x, dep);
+
+   dep = panvk_tess_dispatch_kernel(cmdbuf, tes_info->primitive_mode,
+                                    POLY_TESS_MODE_COUNT, tess.gpu, grids.gpu + 16, dep);
+   const struct panvk_shader_variant *raster =
+      panvk_shader_last_vertex_variant(gfx->tes, gfx->gs.shader);
+   struct panlib_tess_prefix_sum_args prefix = {
+      .p = tess.gpu,
+      .varying_stride = raster->info.varyings.formats.count * 16 + 32,
+      .layers = draw_layer_count(cmdbuf, raster),
+   };
+   panlib_tess_prefix_sum_struct(&ctx, panlib_1d_with_jm_deps(1, 0, dep),
+                                PANLIB_BARRIER_NONE, prefix);
+   dep = panvk_tess_dispatch_kernel(cmdbuf, tes_info->primitive_mode,
+                                    POLY_TESS_MODE_WITH_COUNTS, tess.gpu, grids.gpu + 16,
+                                    batch->vtc_jc.job_index);
+   rast->tess_dep = dep;
+   rast->info.draw_id = draw->info.draw_id;
+   rast->info.indirect.buffer_dev_addr = out.gpu;
+   rast->info.indirect.draw_count = 1;
+   rast->info.prim = params.points_mode ? MESA_PRIM_POINTS :
+                    isolines ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES;
+   return VK_SUCCESS;
+}
+
+static void
+panvk_cmd_draw_tess(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+{
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+   struct panvk_draw_data rast = {0};
+   VkResult result = panvk_tess_prepare_frontend(cmdbuf, draw, &rast);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmdbuf->vk, result);
+      return;
+   }
+
+   /* Rasterize using the TES as the vertex-producing stage. */
+   __typeof__(gfx->vs) vs = gfx->vs;
+   struct vk_dynamic_graphics_state *dyn = &cmdbuf->vk.dynamic_graphics_state;
+   struct vk_vertex_input_state *vi = dyn->vi;
+   struct vk_vertex_input_state empty_vi = {0};
+   dyn->vi = &empty_vi;
+   gfx->vs.shader = gfx->tes;
+   memset(&gfx->vs.desc, 0, sizeof(gfx->vs.desc));
+   gfx_state_set_dirty(cmdbuf, VS);
+   panvk_cmd_draw_indirect(cmdbuf, &rast);
+   gfx->vs = vs;
+   dyn->vi = vi;
+   gfx_state_set_dirty(cmdbuf, VS);
+}
+#endif
 
 static unsigned
 padded_vertex_count(struct panvk_cmd_buffer *cmdbuf, uint32_t vertex_count,
@@ -2614,6 +2950,13 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
       .vertex_range = vertexCount,
    };
 
+#if PAN_ARCH == 7
+   if (cmdbuf->state.gfx.tes) {
+      panvk_cmd_draw_tess(cmdbuf, &draw);
+      return;
+   }
+#endif
+
    if (!cmdbuf->state.gfx.gs.shader) {
       if (mesa_prim_has_adjacency(draw.info.prim) &&
           !lower_direct_adjacency(cmdbuf, &draw))
@@ -2654,6 +2997,13 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
       },
    };
 
+#if PAN_ARCH == 7
+   if (cmdbuf->state.gfx.tes) {
+      panvk_cmd_draw_tess(cmdbuf, &draw);
+      return;
+   }
+#endif
+
    if (cmdbuf->state.gfx.gs.shader) {
       panvk_cmd_draw(cmdbuf, &draw);
       return;
@@ -2692,8 +3042,11 @@ panvk_cmd_draw_indirect_array(struct panvk_cmd_buffer *cmdbuf,
       draw.info.indirect.draw_count = 1;
 #if PAN_ARCH == 7
       draw.info.draw_id = i;
+      if (cmdbuf->state.gfx.tes)
+         panvk_cmd_draw_tess(cmdbuf, &draw);
+      else
 #endif
-      panvk_cmd_draw_indirect(cmdbuf, &draw);
+         panvk_cmd_draw_indirect(cmdbuf, &draw);
       if (vk_command_buffer_has_error(&cmdbuf->vk))
          return;
    }

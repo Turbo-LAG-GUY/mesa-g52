@@ -79,6 +79,23 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
       cfg.thread_storage = tld;
    }
 
+#if PAN_ARCH == 7
+   if (ctx->jm_indirect_grid) {
+      struct panvk_precomp_ctx patch_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+      struct panlib_tess_patch_compute_args args = {
+         .grid = ctx->jm_indirect_grid,
+         .job = job.gpu,
+         .local_size = shader->cs.local_size.x,
+      };
+      panlib_tess_patch_compute_struct(
+         &patch_ctx, panlib_1d_with_jm_deps(1, grid.jm.local_dep, grid.jm.global_dep),
+         PANLIB_BARRIER_JM_SUPPRESS_PREFETCH, args);
+      grid.jm.local_dep = batch->vtc_jc.job_index;
+      grid.jm.global_dep = 0;
+      barrier |= PANLIB_BARRIER_JM_SUPPRESS_PREFETCH;
+   }
+#endif
+
    util_dynarray_append(&batch->jobs, job.cpu);
 
    bool job_barrier = (barrier & PANLIB_BARRIER_JM_BARRIER) != 0;
